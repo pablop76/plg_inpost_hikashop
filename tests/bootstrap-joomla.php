@@ -29,6 +29,8 @@ if (!is_file(JPATH_BASE . '/includes/defines.php')) {
 
 // Poza przeglądarką nie ma nagłówka Host, a Joomla buduje z niego adresy.
 $_SERVER['HTTP_HOST'] = $_SERVER['HTTP_HOST'] ?? 'localhost';
+// Bez tego Joomla składa adres z nazwy skryptu, a pełna ścieżka Windows (C:\...\run.php) go psuje.
+$_SERVER['REQUEST_URI'] = $_SERVER['REQUEST_URI'] ?? '/';
 
 require_once JPATH_BASE . '/includes/defines.php';
 require_once JPATH_BASE . '/includes/framework.php';

@@ -1,7 +1,7 @@
 <?php
 /**
  * @package     HikaShop InPost Paczkomaty Shipping Plugin
- * @version     4.2.26
+ * @version     4.3.0
  * @copyright   (C) 2026
  * @license     GNU/GPLv3 http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -69,6 +69,27 @@ class InpostHika extends \hikashopShippingPlugin
 	// Statusy zamówienia, przy których wolno utworzyć przesyłkę, gdy włączone jest „require_confirmed”.
 	const SHIPMENT_STATUSES = array('confirmed', 'shipped');
 
+	// Usługa ShipX dla typu dostawy metody (delivery_type).
+	const DELIVERY_SERVICES = array(
+		'locker' => 'inpost_locker_standard',
+		'courier_standard' => 'inpost_courier_standard',
+		'courier_alcohol' => 'inpost_courier_alcohol',
+	);
+
+	// Paczka kurierska: pole => najmniejsza wartość i krok w formularzu (wymiary w mm, waga w kg).
+	const COURIER_PARCEL_FIELDS = array('length' => '1', 'width' => '1', 'height' => '1', 'weight' => '0.01');
+
+	// Gabaryty A/B/C w mm wg dokumentacji ShipX („Shipment sizes and services”): 8, 19 i 41 × 38 × 64 cm,
+	// w zakresach pól ShipX długość do 380, szerokość do 640, wysokość 80/190/410.
+	const PARCEL_SIZE_DIMENSIONS = array(
+		'small' => array('length' => 380, 'width' => 640, 'height' => 80),
+		'medium' => array('length' => 380, 'width' => 640, 'height' => 190),
+		'large' => array('length' => 380, 'width' => 640, 'height' => 410),
+	);
+
+	// Każdy gabaryt przyjmuje do 25 kg (ShipX); tyle idzie jako waga kuriera, gdy metoda nie ma własnej.
+	const PARCEL_SIZE_MAX_WEIGHT = 25;
+
 	public $multiple = true;
 	public $name = 'inpost_hika';
 	public $doc_form = 'inpost_hika';
@@ -77,6 +98,13 @@ class InpostHika extends \hikashopShippingPlugin
 
 	// Definicja pól konfiguracyjnych dla HikaShop
 	public $pluginConfig = array(
+		// Typ dostawy metody: paczkomat (mapa w kasie) albo kurier pod adres dostawy (bez mapy).
+		// Kurier to osobna metoda HikaShopa z własną ceną (wtyczka ma $multiple = true).
+		'delivery_type' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_DELIVERY_TYPE', 'list', array(
+			'locker' => 'PLG_HIKASHOPSHIPPING_INPOST_HIKA_DELIVERY_LOCKER',
+			'courier_standard' => 'PLG_HIKASHOPSHIPPING_INPOST_HIKA_DELIVERY_COURIER',
+			'courier_alcohol' => 'PLG_HIKASHOPSHIPPING_INPOST_HIKA_DELIVERY_COURIER_ALCOHOL'
+		)),
 		// ShipX - włącznik i tryb API
 		'enable_shipx' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ENABLE_SHIPX', 'boolean', '0'),
 		'api_mode' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_API_MODE', 'list', array(
@@ -101,6 +129,12 @@ class InpostHika extends \hikashopShippingPlugin
 			'medium' => 'PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_MEDIUM',
 			'large' => 'PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_LARGE'
 		)),
+		// Kurier nie ma szablonów A/B/C: ShipX chce wymiarów w mm i wagi w kg. Puste pola = gabaryt
+		// z domyślnego rozmiaru paczki i 25 kg (courierDefaults); wszystko do zmiany przy zamówieniu.
+		'courier_length' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_OWN_LENGTH', 'input', ''),
+		'courier_width' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_OWN_WIDTH', 'input', ''),
+		'courier_height' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_OWN_HEIGHT', 'input', ''),
+		'courier_weight' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_DEFAULT_WEIGHT', 'input', ''),
 		// Format etykiety: normal (A4, drukarka laserowa/atramentowa) lub A6 (drukarka termiczna/etykietowa)
 		'label_type' => array('PLG_HIKASHOPSHIPPING_INPOST_HIKA_LABEL_TYPE', 'list', array(
 			'normal' => 'PLG_HIKASHOPSHIPPING_INPOST_HIKA_LABEL_TYPE_NORMAL',
@@ -214,9 +248,15 @@ class InpostHika extends \hikashopShippingPlugin
 			$this->handleAdminAjaxActions($order);
 		}
 
+		// Pobierz shipping_params dla konfiguracji ShipX
+		$shippingParams = $this->getShippingParamsForOrder($order);
+		$isCourier = $this->isCourierDelivery($shippingParams);
+
 		// Pobierz paczkomat z bazy (bo może nie być w obiekcie $order)
 		$locker = '';
-		if (!empty($order->inpost_locker)) {
+		if ($isCourier) {
+			// Kurier pod adres: punktu nie ma, adres dostawy pokazuje sam HikaShop.
+		} elseif (!empty($order->inpost_locker)) {
 			$locker = $order->inpost_locker;
 		} else {
 			// Pobierz z bazy danych
@@ -234,7 +274,7 @@ class InpostHika extends \hikashopShippingPlugin
 		// wersji z błędną nazwą kolumny field_frontend). Uzupełniamy kolumnę, żeby wartość pokazała
 		// się także w natywnej sekcji "Dodatkowe informacje". Czytamy WYŁĄCZNIE ze źródła powiązanego
 		// z tym zamówieniem (bez fallbacku do sesji), by nie przenieść przypadkiem cudzego wyboru.
-		if (empty($locker) && !empty($order->order_shipping_params)) {
+		if (!$isCourier && empty($locker) && !empty($order->order_shipping_params)) {
 			$sp = $order->order_shipping_params;
 			if (is_string($sp)) {
 				$sp = @unserialize($sp);
@@ -254,7 +294,7 @@ class InpostHika extends \hikashopShippingPlugin
 			}
 		}
 
-		if (empty($locker)) {
+		if (!$isCourier && empty($locker)) {
 			// Zamówienie z dostawą InPost bez punktu (np. metoda zmieniona w zapleczu): bez tej
 			// informacji administrator nie widział ani punktu, ani panelu ShipX, ani powodu.
 			if ($showShipx) {
@@ -265,20 +305,18 @@ class InpostHika extends \hikashopShippingPlugin
 			return;
 		}
 
-		// Pobierz shipping_params dla konfiguracji ShipX
-		$shippingParams = $this->getShippingParamsForOrder($order);
-
 		// Pobierz shipment_id z bazy (jeśli już utworzono przesyłkę)
 		$shipmentId = $this->getShipmentIdForOrder($order->order_id);
 
-		$label = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_FIELD_LABEL');
-
 		// Wyświetl HTML bezpośrednio (echo) - to jest wywoływane w trakcie renderowania
-		echo '<div id="inpost_locker_info" style="background:#fff3cd; border:2px solid #ffc107; padding:15px; margin:15px 0; border-radius:8px; font-size:14px;">';
-		echo '<strong style="color:#856404; font-size:16px;">' . self::LOCKER_ICON_HTML . ' ' . htmlspecialchars($label) . ':</strong><br>';
-		echo '<span style="color:#333; font-size:15px; font-weight:bold;">' . htmlspecialchars($locker) . '</span>';
-		echo '</div>';
-		
+		if (!$isCourier) {
+			$label = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_FIELD_LABEL');
+			echo '<div id="inpost_locker_info" style="background:#fff3cd; border:2px solid #ffc107; padding:15px; margin:15px 0; border-radius:8px; font-size:14px;">';
+			echo '<strong style="color:#856404; font-size:16px;">' . self::LOCKER_ICON_HTML . ' ' . htmlspecialchars($label) . ':</strong><br>';
+			echo '<span style="color:#333; font-size:15px; font-weight:bold;">' . htmlspecialchars($locker) . '</span>';
+			echo '</div>';
+		}
+
 
 		   // Sekcja ShipX API - TYLKO w widoku zamówienia na zapleczu
 		   if (!$showShipx) {
@@ -314,7 +352,9 @@ class InpostHika extends \hikashopShippingPlugin
 
 		echo '<div id="inpost_shipx_admin" style="background:#e3f2fd; border:2px solid #2196f3; padding:15px; margin:15px 0; border-radius:8px; font-size:14px;">';
 		echo '<strong style="color:#1565c0;">🚚 InPost ShipX (Admin):</strong> ' . $envBadge
-			. ' <small>(kod: ' . htmlspecialchars($lockerCode) . ')</small><br>';
+			. ' <small>(' . ($isCourier
+				? htmlspecialchars(Text::_($this->pluginConfig['delivery_type'][2][$this->deliveryType($shippingParams)]))
+				: 'kod: ' . htmlspecialchars($lockerCode)) . ')</small><br>';
 
 		if (!empty($shippingParams->debug)) {
 			$debugLogFile = $this->resolveDebugLogPath();
@@ -395,7 +435,7 @@ class InpostHika extends \hikashopShippingPlugin
 			// Pełna odpowiedź API ShipX nie jest pokazywana na stronie zamówienia — to dane
 			// diagnostyczne; ich miejsce jest w logach (JPATH_ROOT/logs/inpost_hika_debug.log,
 			// gdy w konfiguracji włączony jest „debug”).
-			$this->debug('Shipment info (order view)', $shipmentInfo, $shippingParams);
+			$this->debug('Shipment info (order view)', $this->debugSummary($shipmentInfo), $shippingParams);
 
 			// Przesyłka istnieje - zawsze pokazujemy "Pobierz etykietę" + "Utwórz ponownie".
 			// Nie ma kroku "Opłać" (usunięty w v4.2.9): przesyłka z usługą inpost_locker_standard
@@ -443,31 +483,46 @@ class InpostHika extends \hikashopShippingPlugin
 				echo '<form method="post" style="display:inline-block;">';
 				echo '<input type="hidden" name="inpost_action" value="create_shipment" />';
 				echo '<input type="hidden" name="order_id" value="' . (int)$order->order_id . '" />';
-				if ($isSandbox) {
-					// W trybie sandbox pole jest edytowalne: domyślnie realny kod wybrany na mapie
-					// (zwykle waliduje się już w sandboxie), a gdyby InPost go odrzucił - można wpisać
-					// kod testowy jako furtkę awaryjną.
-					echo '<input type="text" name="locker_name" value="' . htmlspecialchars($lockerCode) . '" style="width:100px; padding:5px; margin-right:5px;" placeholder="Kod paczkomatu" />';
-					echo '<small style="color:#666; display:block; margin-bottom:5px;">Sandbox: jeśli realny kod zostanie odrzucony, użyj testowego (np. BBI02A, AND01A).</small>';
+				if ($isCourier) {
+					// Wymiary i waga dla TEGO zamówienia (domyślnie gabaryt i waga z ustawień metody)
+					$courierDefaults = $this->courierDefaults($shippingParams, $order);
+					foreach (self::COURIER_PARCEL_FIELDS as $field => $step) {
+						// Pole liczbowe przeglądarki odrzuca przecinek („3,5” wpisane w ustawieniach).
+						$value = str_replace(',', '.', (string)$courierDefaults[$field]);
+						echo '<label style="display:inline-block; margin-right:8px; color:#333;">'
+							. Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_' . strtoupper($field)) . ': '
+							. '<input type="number" name="parcel_' . $field . '" value="' . htmlspecialchars($value) . '"'
+							. ' min="' . $step . '" step="' . $step . '" required style="width:80px; padding:5px;" /></label>';
+					}
+					// Produkty zwykle nie mają wymiarów, więc wtyczka nie sprawdzi, czy zawartość się mieści.
+					echo '<small style="color:#856404; display:block; margin:5px 0;">' . Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_CHECK_PARCEL') . '</small>';
 				} else {
-					echo '<input type="hidden" name="locker_name" value="' . htmlspecialchars($lockerCode) . '" />';
-				}
+					if ($isSandbox) {
+						// W trybie sandbox pole jest edytowalne: domyślnie realny kod wybrany na mapie
+						// (zwykle waliduje się już w sandboxie), a gdyby InPost go odrzucił - można wpisać
+						// kod testowy jako furtkę awaryjną.
+						echo '<input type="text" name="locker_name" value="' . htmlspecialchars($lockerCode) . '" style="width:100px; padding:5px; margin-right:5px;" placeholder="Kod paczkomatu" />';
+						echo '<small style="color:#666; display:block; margin-bottom:5px;">Sandbox: jeśli realny kod zostanie odrzucony, użyj testowego (np. BBI02A, AND01A).</small>';
+					} else {
+						echo '<input type="hidden" name="locker_name" value="' . htmlspecialchars($lockerCode) . '" />';
+					}
 
-				// Wybór rozmiaru paczki dla TEGO zamówienia (domyślnie wg konfiguracji wtyczki)
-				$defaultSize = $shippingParams->default_parcel_size ?? 'small';
-				$sizeOptions = array(
-					'small'  => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_SMALL'),
-					'medium' => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_MEDIUM'),
-					'large'  => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_LARGE'),
-				);
-				echo '<label style="display:inline-block; margin-right:5px; color:#333;">'
-					. Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SELECT_PARCEL_SIZE') . ': </label>';
-				echo '<select name="parcel_size" style="padding:6px; margin-right:8px; border-radius:4px;">';
-				foreach ($sizeOptions as $sizeValue => $sizeLabel) {
-					$selected = ($sizeValue === $defaultSize) ? ' selected' : '';
-					echo '<option value="' . $sizeValue . '"' . $selected . '>' . htmlspecialchars($sizeLabel) . '</option>';
+					// Wybór rozmiaru paczki dla TEGO zamówienia (domyślnie wg konfiguracji wtyczki)
+					$defaultSize = $shippingParams->default_parcel_size ?? 'small';
+					$sizeOptions = array(
+						'small'  => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_SMALL'),
+						'medium' => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_MEDIUM'),
+						'large'  => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_LARGE'),
+					);
+					echo '<label style="display:inline-block; margin-right:5px; color:#333;">'
+						. Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SELECT_PARCEL_SIZE') . ': </label>';
+					echo '<select name="parcel_size" style="padding:6px; margin-right:8px; border-radius:4px;">';
+					foreach ($sizeOptions as $sizeValue => $sizeLabel) {
+						$selected = ($sizeValue === $defaultSize) ? ' selected' : '';
+						echo '<option value="' . $sizeValue . '"' . $selected . '>' . htmlspecialchars($sizeLabel) . '</option>';
+					}
+					echo '</select>';
 				}
-				echo '</select>';
 
 				echo HTMLHelper::_('form.token');
 				echo '<button type="submit" class="btn btn-small btn-primary" style="background:#007bff; color:#fff; padding:8px 15px; border-radius:4px; border:none; cursor:pointer;">';
@@ -519,6 +574,137 @@ class InpostHika extends \hikashopShippingPlugin
 		$requireConfirmed = isset($shippingParams->require_confirmed) ? (bool)$shippingParams->require_confirmed : true;
 
 		return !$requireConfirmed || in_array((string)($order->order_status ?? ''), self::SHIPMENT_STATUSES, true);
+	}
+
+	/**
+	 * Typ dostawy metody: locker, courier_standard albo courier_alcohol.
+	 * Metody zapisane przed 4.3.0 nie mają tego ustawienia i zostają paczkomatem.
+	 */
+	protected function deliveryType($shippingParams)
+	{
+		$type = is_object($shippingParams) ? (string)($shippingParams->delivery_type ?? '') : '';
+
+		return isset(self::DELIVERY_SERVICES[$type]) ? $type : 'locker';
+	}
+
+	protected function isCourierDelivery($shippingParams)
+	{
+		return $this->deliveryType($shippingParams) !== 'locker';
+	}
+
+	/**
+	 * Domyślna paczka kurierska: wymiary gabarytu z „Domyślnego rozmiaru paczki” (nieznany = A)
+	 * i limit wagi gabarytu, chyba że metoda ma własny wymiar albo wagę (każde pole osobno).
+	 * Waga zamówienia z HikaShopa, gdy produkty mają wagę, wygrywa z wagą z ustawień metody.
+	 */
+	protected function courierDefaults($shippingParams, $order = null)
+	{
+		$size = (string)($shippingParams->default_parcel_size ?? '');
+		$defaults = (self::PARCEL_SIZE_DIMENSIONS[$size] ?? self::PARCEL_SIZE_DIMENSIONS['small'])
+			+ array('weight' => self::PARCEL_SIZE_MAX_WEIGHT);
+		foreach ($defaults as $field => $value) {
+			$own = (float)str_replace(',', '.', (string)($shippingParams->{'courier_' . $field} ?? ''));
+			if ($own > 0) {
+				$defaults[$field] = $own;
+			}
+		}
+
+		$orderWeight = $this->orderWeightKg($order);
+		if ($orderWeight > 0) {
+			$defaults['weight'] = $orderWeight;
+		}
+
+		return $defaults;
+	}
+
+	/**
+	 * Waga zamówienia w kg (suma produktów, jak liczy ją HikaShop) albo 0, gdy jej nie ma.
+	 */
+	protected function orderWeightKg($order)
+	{
+		$weight = is_object($order) ? (float)($order->order_weight ?? 0) : 0.0;
+		if ($weight <= 0) {
+			return 0.0;
+		}
+
+		return round((float)hikashop_get('helper.weight')->convert($weight, (string)($order->order_weight_unit ?? ''), 'kg'), 2);
+	}
+
+	/**
+	 * Paczka kurierska dla ShipX.
+	 * Wartości z formularza zamówienia mają pierwszeństwo przed gabarytem i wagą z ustawień metody.
+	 */
+	protected function buildCourierParcel(array $parcel, $shippingParams, $service, $order = null)
+	{
+		$defaults = $this->courierDefaults($shippingParams, $order);
+		$values = array();
+		foreach (array_keys(self::COURIER_PARCEL_FIELDS) as $field) {
+			$value = $parcel[$field] ?? 0;
+			if ((float)$value <= 0) {
+				$value = $defaults[$field];
+			}
+			$values[$field] = (float)str_replace(',', '.', (string)$value);
+		}
+
+		$result = array(
+			'dimensions' => array(
+				'length' => $values['length'],
+				'width' => $values['width'],
+				'height' => $values['height'],
+			),
+			'weight' => array('amount' => $values['weight']),
+		);
+
+		// Numer paczki ShipX nadaje tylko przy kurierze standard (jak oficjalny moduł InPost).
+		if ($service === 'inpost_courier_standard') {
+			$result = array('id' => '#1') + $result;
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Adres odbiorcy dla kuriera albo null, gdy adresu nie da się wysłać.
+	 *
+	 * Kurier standard przyjmuje ulicę z numerem w line1. Usługa alkoholowa chce osobno
+	 * ulicy i numeru domu, a HikaShop trzyma je w jednym polu: numer bierzemy z końca
+	 * ulicy („Długa 5/3”, „3 Maja 15 m. 2”), a gdy go tam nie ma, z drugiej linii adresu.
+	 */
+	protected function buildReceiverAddress($address, $service)
+	{
+		$street = trim((string)preg_replace('/\s+/u', ' ', (string)($address->address_street ?? '')));
+		$street2 = trim((string)($address->address_street2 ?? ''));
+		$city = trim((string)($address->address_city ?? ''));
+		$postCode = $this->normalizePostCode($address->address_post_code ?? '');
+
+		if ($street === '' || $city === '' || $postCode === '') {
+			return null;
+		}
+
+		// shortcut: zawsze PL, bo kurier InPost w ShipX doręcza tylko w kraju; przy wysyłce za granicę brać kod z address_country.
+		$result = array('city' => $city, 'post_code' => $postCode, 'country_code' => 'PL');
+
+		if ($service !== 'inpost_courier_alcohol') {
+			$result['line1'] = $street;
+			if ($street2 !== '') {
+				$result['line2'] = $street2;
+			}
+
+			return $result;
+		}
+
+		// Najkrótsza ulica, po której reszta jest numerem: „3 Maja 15 m. 2” → „3 Maja” + „15 m. 2”.
+		if (preg_match('/^(.*?\S)\s+(\d+\s*[a-z]?(?:\s*[\/\\\\-]\s*\d+\s*[a-z]?)?(?:\s*(?:m\.?|lok\.?|lokal)\s*\d+\s*[a-z]?)?)$/iu', $street, $m)) {
+			$result['street'] = $m[1];
+			$result['building_number'] = $m[2];
+		} elseif ($street2 !== '') {
+			$result['street'] = $street;
+			$result['building_number'] = $street2;
+		} else {
+			return null;
+		}
+
+		return $result;
 	}
 
 	/**
@@ -683,7 +869,11 @@ class InpostHika extends \hikashopShippingPlugin
 			case 'create_shipment':
 				$lockerName = $input->getString('locker_name', '');
 				$parcelSize = $input->getCmd('parcel_size', '');
-				$this->handleCreateShipment($order, $lockerName, $shippingParams, $parcelSize);
+				$parcel = array();
+				foreach (array_keys(self::COURIER_PARCEL_FIELDS) as $field) {
+					$parcel[$field] = $input->getFloat('parcel_' . $field, 0);
+				}
+				$this->handleCreateShipment($order, $lockerName, $shippingParams, $parcelSize, $parcel);
 				break;
 				
 			case 'recreate_shipment':
@@ -765,9 +955,11 @@ class InpostHika extends \hikashopShippingPlugin
 	/**
 	 * Tworzy przesyłkę w ShipX API
 	 */
-	protected function handleCreateShipment($order, $lockerName, $shippingParams, $parcelSize = '')
+	protected function handleCreateShipment($order, $lockerName, $shippingParams, $parcelSize = '', $parcel = array())
 	{
 		$app = Factory::getApplication();
+		$service = self::DELIVERY_SERVICES[$this->deliveryType($shippingParams)];
+		$isCourier = $service !== 'inpost_locker_standard';
 
 		// Rozmiar paczki: preferuj wybrany na tym zamówieniu (formularz), z fallbackiem
 		// do domyślnego z konfiguracji wtyczki. Waliduj wobec dozwolonych szablonów InPost.
@@ -786,6 +978,10 @@ class InpostHika extends \hikashopShippingPlugin
 		$sendingMethod = $shippingParams->sending_method ?? 'parcel_locker';
 		if (!in_array($sendingMethod, $allowedSending, true)) {
 			$sendingMethod = 'parcel_locker';
+		}
+		// Kurier standard nie przyjmuje nadania w paczkomacie: zostaje kurier po odbiór.
+		if ($isCourier && $sendingMethod === 'parcel_locker') {
+			$sendingMethod = 'dispatch_order';
 		}
 
 		// Zabezpieczenie przed utworzeniem kilku przesyłek dla jednego zamówienia
@@ -825,7 +1021,7 @@ class InpostHika extends \hikashopShippingPlugin
 		
 		// Kod punktu wielkimi literami, z myślnikiem PaczkoPunktów (w sandboxie pole jest edytowalne ręcznie)
 		$targetPoint = $this->lockerCode($lockerName);
-		if ($targetPoint === '') {
+		if (!$isCourier && $targetPoint === '') {
 			$app->enqueueMessage('Błąd: brak kodu paczkomatu dla tego zamówienia.', 'error');
 			return;
 		}
@@ -843,20 +1039,43 @@ class InpostHika extends \hikashopShippingPlugin
 		// Zgodnie z dokumentacją ShipX (tryb uproszczony) wymagane są tylko:
 		// receiver, parcels (tablica) i service. Sender jest opcjonalny - gdy go nie wyślemy,
 		// InPost użyje danych organizacji.
-		$shipmentData = array(
-			'receiver' => $receiver,
-			'parcels' => array(
-				array(
-					'template' => $parcelSize
+		if ($isCourier) {
+			$courierParcel = $this->buildCourierParcel($parcel, $shippingParams, $service, $order);
+			$receiverAddress = $this->buildReceiverAddress($address, $service);
+			if ($receiverAddress === null) {
+				// Ulicę wpisał klient, a komunikaty Joomli nie zabezpieczają HTML.
+				$app->enqueueMessage(Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_NO_ADDRESS', htmlspecialchars((string)($address->address_street ?? ''), ENT_QUOTES, 'UTF-8')), 'error');
+				return;
+			}
+			$receiver['address'] = $receiverAddress;
+
+			// Kurier: opis w comments, nie w reference (jak oficjalny moduł InPost). Usługa
+			// alkoholowa nie przyjmuje sending_method (zawsze odbiór przez kuriera).
+			$shipmentData = array(
+				'receiver' => $receiver,
+				'parcels' => array($courierParcel),
+				'service' => $service,
+				'comments' => 'Zamówienie #' . $order->order_id,
+			);
+			if ($service === 'inpost_courier_standard') {
+				$shipmentData['custom_attributes'] = array('sending_method' => $sendingMethod);
+			}
+		} else {
+			$shipmentData = array(
+				'receiver' => $receiver,
+				'parcels' => array(
+					array(
+						'template' => $parcelSize
+					)
+				),
+				'service' => 'inpost_locker_standard',
+				'reference' => 'Zamówienie #' . $order->order_id,
+				'custom_attributes' => array(
+					'target_point' => $targetPoint,
+					'sending_method' => $sendingMethod
 				)
-			),
-			'service' => 'inpost_locker_standard',
-			'reference' => 'Zamówienie #' . $order->order_id,
-			'custom_attributes' => array(
-				'target_point' => $targetPoint,
-				'sending_method' => $sendingMethod
-			)
-		);
+			);
+		}
 
 		$sender = $this->buildSender($shippingParams);
 		if ($sender !== null) {
@@ -865,7 +1084,8 @@ class InpostHika extends \hikashopShippingPlugin
 			$this->debug('Sender pominięty (niekompletne dane) - ShipX użyje danych organizacji', null, $shippingParams);
 		}
 
-		$this->debug('Creating shipment', $shipmentData, $shippingParams);
+		// Bez odbiorcy i nadawcy: dziennik nie trzyma danych osobowych, wystarczy numer zamówienia.
+		$this->debug('Creating shipment', array('order_id' => (int)$order->order_id) + array_diff_key($shipmentData, array('receiver' => 1, 'sender' => 1)), $shippingParams);
 
 		// Rezerwacja tuż przed wywołaniem InPost. Kto przegrał wyścig (drugie kliknięcie),
 		// ten nie woła API w ogóle.
@@ -883,6 +1103,21 @@ class InpostHika extends \hikashopShippingPlugin
 			$shipmentData,
 			$shippingParams
 		);
+
+		// Sandbox ShipX nie ma kuriera standard dla konta bez umowy. Ta sama przesyłka idzie wtedy
+		// jako C2C, żeby dało się sprawdzić cały proces z etykietą. Na produkcji odmowa zostaje odmową.
+		if ($service === 'inpost_courier_standard'
+			&& ($shippingParams->api_mode ?? 'production') === 'sandbox'
+			&& ($result->error ?? '') === 'missing_trucker_id') {
+			$shipmentData['service'] = 'inpost_courier_c2c';
+			$app->enqueueMessage(Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_SANDBOX_C2C'), 'warning');
+			$result = $this->callShipXApi(
+				'POST',
+				'/v1/organizations/' . $shippingParams->shipx_organization_id . '/shipments',
+				$shipmentData,
+				$shippingParams
+			);
+		}
 
 		if ($result && isset($result->id)) {
 			// Sukces - numer przesyłki zastępuje rezerwację
@@ -914,7 +1149,9 @@ class InpostHika extends \hikashopShippingPlugin
 			// a etykieta staje się dostępna gdy InPost ją przygotuje (async, czasem kilka-
 			// -kilkanaście sekund). Konto InPost obciąża się za przesyłkę niezależnie -
 			// nie ma osobnego kroku "opłać".
-			$sizeLabel = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_' . strtoupper($parcelSize));
+			$sizeLabel = $isCourier
+				? implode(' × ', $shipmentData['parcels'][0]['dimensions']) . ' mm, ' . $shipmentData['parcels'][0]['weight']['amount'] . ' kg'
+				: Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_' . strtoupper($parcelSize));
 			$app->enqueueMessage(
 				'Przesyłka InPost utworzona! ID: ' . $result->id . ' (rozmiar: ' . $sizeLabel . '). '
 				. 'Etykieta będzie dostępna do pobrania, gdy InPost przetworzy przesyłkę - jeśli '
@@ -1075,6 +1312,15 @@ class InpostHika extends \hikashopShippingPlugin
 		if (strpos($details, 'post_code') !== false) {
 			return 'Błąd: Nieprawidłowy kod pocztowy. Użyj formatu XX-XXX (np. 00-001).';
 		}
+
+		// Odpowiedzi sandboxu ShipX z 17.12.2026 dla konta bez umowy kurierskiej.
+		if ($error === 'missing_trucker_id') {
+			return 'Błąd: konto InPost nie ma ustawionej umowy na przesyłki kurierskie (brak numeru „trucker ID”). Usługę kuriera trzeba włączyć u opiekuna InPost.';
+		}
+
+		if (strpos($details, '"service"') !== false && strpos($details, 'unavailable') !== false) {
+			return 'Błąd: wybrana usługa InPost nie jest dostępna na tym koncie (np. kurier z alkoholem wymaga osobnej umowy). Zmień typ dostawy metody albo włącz usługę u opiekuna InPost.';
+		}
 		
 		if ($error === 'validation_failed') {
 			return 'Błąd walidacji danych: ' . $details;
@@ -1114,7 +1360,7 @@ class InpostHika extends \hikashopShippingPlugin
 			null,
 			$shippingParams
 		);
-		$this->debug('Cancel shipment result', $result, $shippingParams);
+		$this->debug('Cancel shipment result', $this->debugSummary($result), $shippingParams);
 
 		// DELETE zwraca zaktualizowany obiekt przesyłki ze statusem `cancelled` przy sukcesie.
 		if (is_object($result) && isset($result->status)) {
@@ -1171,6 +1417,14 @@ class InpostHika extends \hikashopShippingPlugin
 		} else {
 			// Spróbuj zdekodować jako JSON żeby zobaczyć błąd
 			$errorData = @json_decode($labelData);
+
+			// Odrzucona płatność: przesyłka nigdy się nie potwierdzi, więc rada „odczekaj” by myliła.
+			if (is_object($errorData) && ($errorData->message ?? '') === 'shipment_status_incorrect'
+				&& $this->isPaymentRefused($this->callShipXApi('GET', '/v1/shipments/' . $shipmentId, null, $shippingParams))) {
+				Factory::getApplication()->enqueueMessage(Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_LABEL_NO_FUNDS'), 'error');
+				return;
+			}
+
 			$errorMsg = 'Błąd pobierania etykiety.';
 			// Tekst z serwera InPost trafia do komunikatu Joomli, który nie jest escapowany.
 			if ($errorData && isset($errorData->message) && is_scalar($errorData->message)) {
@@ -1183,6 +1437,24 @@ class InpostHika extends \hikashopShippingPlugin
 		}
 	}
 	
+	/**
+	 * Czy przesyłka stoi, bo InPost odrzucił za nią płatność (brak środków albo zaległość na koncie).
+	 */
+	protected function isPaymentRefused($shipment)
+	{
+		if (($shipment->status ?? '') !== 'offer_selected') {
+			return false;
+		}
+
+		foreach ((array) ($shipment->transactions ?? array()) as $transaction) {
+			if (($transaction->details->error ?? '') === 'debt_collection') {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	/**
 	 * Tłumaczy techniczny status ShipX na czytelną polską nazwę.
 	 * Nazwy statusów wg oficjalnego modułu InPost (ShipX). Dla nieznanego statusu
@@ -1227,15 +1499,16 @@ class InpostHika extends \hikashopShippingPlugin
 	protected function callShipXApi($method, $endpoint, $data = null, $shippingParams = null, $rawResponse = false)
 	{
 		$apiMode = $shippingParams->api_mode ?? 'production';
-		$baseUrl = ($apiMode === 'sandbox') ? self::SHIPX_API_URL_SANDBOX : self::SHIPX_API_URL;
+		// static::, żeby testy mogły skierować żądania do atrapy ShipX na 127.0.0.1 zamiast do InPost.
+		$baseUrl = ($apiMode === 'sandbox') ? static::SHIPX_API_URL_SANDBOX : static::SHIPX_API_URL;
 		$token = $shippingParams->shipx_token ?? '';
 		
 		$url = $baseUrl . $endpoint;
 		
+		// Treść żądania (dane odbiorcy) celowo pomijana; skrót przesyłki zapisuje „Creating shipment”.
 		$this->debug('ShipX API Call', [
 			'method' => $method,
-			'url' => $url,
-			'data' => $data
+			'url' => $url
 		], $shippingParams);
 		
 		$ch = curl_init();
@@ -1277,7 +1550,7 @@ class InpostHika extends \hikashopShippingPlugin
 			'http_code' => $httpCode,
 			'error' => $error,
 			'response_length' => strlen($response),
-			'response_body' => substr($response, 0, 2000)
+			'response' => $this->debugSummary($response)
 		], $shippingParams);
 		
 		if ($error) {
@@ -1454,7 +1727,7 @@ class InpostHika extends \hikashopShippingPlugin
 			return $shippingDisplay;
 
 		foreach ($usable_rates as $key => $rate) {
-			if ($rate->shipping_type !== $this->name)
+			if ($rate->shipping_type !== $this->name || $this->isCourierDelivery($rate->shipping_params ?? null))
 				continue;
 			$this->decorateRateWithWidget($rate, $selectedLocker);
 			$usable_rates[$key] = $rate;
@@ -1470,6 +1743,7 @@ class InpostHika extends \hikashopShippingPlugin
 		$element->shipping_description = 'Dostawa 1-2 dni robocze; weekend możliwy zależnie od usługi.';
 		$element->shipping_type = $this->name;
 		$element->shipping_params = new \stdClass();
+		$element->shipping_params->delivery_type = 'locker';
 		$element->shipping_params->enable_shipx = 0;
 		$element->shipping_params->api_mode = 'production';
 		// ShipX API
@@ -1559,6 +1833,22 @@ class InpostHika extends \hikashopShippingPlugin
 	}
 
 	/**
+	 * Odpowiedź ShipX do dziennika bez danych osobowych odbiorcy i nadawcy: numer przesyłki,
+	 * status, numer nadania i opis błędu. Przyjmuje obiekt, tablicę albo surowy JSON.
+	 */
+	protected function debugSummary($response)
+	{
+		if (is_string($response)) {
+			$response = json_decode($response, true);
+		}
+		if (!is_array($response) && !is_object($response)) {
+			return null;
+		}
+
+		return array_intersect_key((array)$response, array_flip(array('id', 'status', 'tracking_number', 'error', 'message', 'description', 'details', '_httpCode')));
+	}
+
+	/**
 	 * Logowanie debug do pliku
 	 */
 	protected function debug($message, $data = null, $shippingParams = null)
@@ -1605,63 +1895,75 @@ class InpostHika extends \hikashopShippingPlugin
 	}
 
 	/**
-	 * Dodaje JavaScript do ukrywania pól ShipX gdy wyłączone
+	 * Chowa ustawienia, które przy wybranej konfiguracji nic nie robią: pola ShipX przy
+	 * wyłączonym ShipX, mapę przy kurierze, wymiary i wagę paczki kurierskiej przy paczkomacie.
 	 */
 	public function onShippingConfiguration(&$element)
 	{
 		parent::onShippingConfiguration($element);
-		
-		// JavaScript do ukrywania/pokazywania pól ShipX
-		// HikaShop booleanlist używa radiobuttons z wartościami "1" i "0"
-		$js = "
-		<script>
-		document.addEventListener('DOMContentLoaded', function() {
-			// Szukaj wszystkich radio buttonów dla enable_shipx
-			var radios = document.querySelectorAll('input[type=\"radio\"][name*=\"enable_shipx\"]');
-			if (!radios.length) {
-				console.log('InPost: enable_shipx radios not found');
-				return;
-			}
-			
-			// Lista pól do ukrycia gdy ShipX wyłączony
-			var shipxFields = ['api_mode', 'shipx_token', 'shipx_organization_id', 
+
+		// Grupa => pola. Grupa mówi, kiedy pole jest zbędne (patrz `hidden` w skrypcie).
+		$fields = array(
+			'shipx' => array('api_mode', 'shipx_token', 'shipx_organization_id',
 				'sender_name', 'sender_company', 'sender_email', 'sender_phone',
 				'sender_street', 'sender_building', 'sender_city', 'sender_postcode',
-				'default_parcel_size'];
-			
-			function toggleShipxFields() {
-				// Znajdź zaznaczony radio
-				var enabled = false;
-				radios.forEach(function(radio) {
+				'default_parcel_size', 'courier_length', 'courier_width', 'courier_height', 'courier_weight'),
+			'locker' => array('geowidget_api', 'geowidget_token', 'geowidget_config', 'default_lat', 'default_lng',
+				'default_zoom', 'show_parcel_lockers', 'show_pops'),
+			// Rozmiar paczki zostaje przy kurierze: z niego idą wymiary (courierDefaults).
+			'courier' => array('courier_length', 'courier_width', 'courier_height', 'courier_weight'),
+			// Usługa kurierska z alkoholem nie przyjmuje sending_method (patrz handleCreateShipment).
+			'not_alcohol' => array('sending_method'),
+		);
+
+		// HikaShop nadaje każdemu wierszowi ustawień id „data_shipping_shipping_params_<pole>_line”.
+		$js = <<<'JS'
+		<script>
+		document.addEventListener('DOMContentLoaded', function () {
+			var groups = __GROUPS__;
+			var shipxRadios = document.querySelectorAll('input[type="radio"][name$="[enable_shipx]"]');
+			var typeSelect = document.querySelector('select[name$="[delivery_type]"]');
+
+			function toggleFields() {
+				var shipx = false;
+				shipxRadios.forEach(function (radio) {
 					if (radio.checked && radio.value == '1') {
-						enabled = true;
+						shipx = true;
 					}
 				});
-				
-				console.log('InPost: ShipX enabled = ' + enabled);
-				
-				shipxFields.forEach(function(fieldName) {
-					// Szukaj pola po nazwie (może być input, select, textarea)
-					var field = document.querySelector('[name*=\"' + fieldName + '\"]');
-					if (field) {
-						var row = field.closest('tr');
-						if (row) {
-							row.style.display = enabled ? '' : 'none';
-						}
+				var type = typeSelect ? typeSelect.value : 'locker';
+				var hidden = {
+					shipx: !shipx,
+					locker: type !== 'locker',
+					courier: type === 'locker',
+					not_alcohol: type === 'courier_alcohol'
+				};
+				var rows = {};
+				Object.keys(groups).forEach(function (group) {
+					groups[group].forEach(function (field) {
+						rows[field] = rows[field] || hidden[group];
+					});
+				});
+				Object.keys(rows).forEach(function (field) {
+					var row = document.getElementById('data_shipping_shipping_params_' + field + '_line');
+					if (row) {
+						row.style.display = rows[field] ? 'none' : '';
 					}
 				});
 			}
-			
-			// Toggle na start i przy zmianie każdego radio
-			toggleShipxFields();
-			radios.forEach(function(radio) {
-				radio.addEventListener('change', toggleShipxFields);
+
+			toggleFields();
+			shipxRadios.forEach(function (radio) {
+				radio.addEventListener('change', toggleFields);
 			});
+			if (typeSelect) {
+				typeSelect.addEventListener('change', toggleFields);
+			}
 		});
 		</script>
-		";
-		
-		echo $js;
+		JS;
+
+		echo str_replace('__GROUPS__', json_encode($fields), $js);
 	}
 
 	public function onAfterOrderConfirm(&$order, &$methods, $method_id)
@@ -1669,11 +1971,20 @@ class InpostHika extends \hikashopShippingPlugin
 		parent::onAfterOrderConfirm($order, $methods, $method_id);
 		
 		// Pobierz shipping_params dla debug
+		// HikaShop podaje tu $cart->shipping, listę numerowaną od zera, a nie po shipping_id.
 		$shippingParamsForDebug = null;
-		if (!empty($methods) && isset($methods[$method_id])) {
-			$shippingParamsForDebug = $methods[$method_id]->shipping_params ?? null;
+		foreach ((array)$methods as $method) {
+			if (is_object($method) && (int)($method->shipping_id ?? 0) === (int)$method_id) {
+				$shippingParamsForDebug = $method->shipping_params ?? null;
+				break;
+			}
 		}
 		
+		// Kurier pod adres: punktu nie ma, a sesja mogła zostać z wyboru na mapie przy innej metodzie.
+		if ($this->isCourierDelivery($shippingParamsForDebug)) {
+			return;
+		}
+
 		$app = Factory::getApplication();
 		$db = Factory::getContainer()->get(DatabaseInterface::class);
 
@@ -1730,13 +2041,16 @@ class InpostHika extends \hikashopShippingPlugin
 		
 		$db = Factory::getContainer()->get(DatabaseInterface::class);
 		$query = $db->getQuery(true)
-			->select('shipping_type')
+			->select($db->quoteName(array('shipping_type', 'shipping_params')))
 			->from($db->quoteName('#__hikashop_shipping'))
 			->where($db->quoteName('shipping_id') . ' = ' . (int)$order->order_shipping_id);
 		$db->setQuery($query);
-		$shippingType = $db->loadResult();
-		
-		if ($shippingType !== $this->name) return;
+		$method = $db->loadObject();
+
+		if (!$method || $method->shipping_type !== $this->name) return;
+
+		// Kurier pod adres: punkt nie jest potrzebny, adres dostawy sprawdza sam HikaShop.
+		if ($this->isCourierDelivery(@unserialize((string)$method->shipping_params))) return;
 
 		$app = Factory::getApplication();
 

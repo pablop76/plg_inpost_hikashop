@@ -17,6 +17,12 @@ Plugin wysyłkowy dla HikaShop (Joomla 4/5/6) integrujący InPost Paczkomaty z m
 - ✅ Walidacja - blokada zamówienia bez wybranego punktu
 - ✅ Modal z mapą i przyciskiem zamknięcia
 
+### Kurier InPost pod adres (od 4.3.0)
+
+- ✅ Osobna metoda dostawy z własną ceną: kurier standard albo kurier z alkoholem (`inpost_courier_alcohol`)
+- ✅ W kasie bez mapy i bez wyboru punktu, przesyłka idzie na adres dostawy zamówienia
+- ✅ Wymiary (mm) i waga (kg) paczki: domyślne w ustawieniach metody, do zmiany przy tworzeniu przesyłki
+
 ### ShipX API (Admin - tworzenie przesyłek)
 
 - ✅ Tworzenie przesyłki InPost bezpośrednio z panelu zamówienia
@@ -109,6 +115,30 @@ Od 4.2.23 adres serwera aktualizacji w manifeście nie zawiera tego słowa dosł
 4. Ustaw cenę wysyłki, strefę i inne standardowe opcje HikaShop
 5. Zapisz
 
+### Kurier pod adres (od 4.3.0)
+
+Kurier to osobna metoda dostawy tej samej wtyczki, z własną ceną. Dodaj drugą metodę InPost (**Nowy → InPost**) i ustaw:
+
+| Opcja | Opis |
+| ----- | ---- |
+| **Typ dostawy** | „Kurier InPost pod adres dostawy” (`inpost_courier_standard`) albo „Kurier InPost z alkoholem” (`inpost_courier_alcohol`, usługa musi być w umowie z InPost). Metody bez tego ustawienia (sprzed 4.3.0) działają jak paczkomat |
+| Domyślny rozmiar paczki | Gabaryt, z którego wtyczka bierze wymiary paczki kurierskiej (wg dokumentacji ShipX): A 80 × 380 × 640 mm, B 190 × 380 × 640 mm, C 410 × 380 × 640 mm (wysokość × długość × szerokość). Kurier nie ma szablonów A/B/C, więc do InPost idą same liczby |
+| Kurier: własna długość, szerokość, wysokość (mm) | Opcjonalne, np. stały karton na wino. Wpisane pole zastępuje wymiar gabarytu, puste zostawia gabaryt |
+| Kurier: waga paczki (kg), gdy zamówienie nie ma wagi | Waga dla zamówień bez wagi. Formularz „Utwórz przesyłkę” podpowiada wagę zamówienia z HikaShopa (suma wag produktów), a gdy produkty nie mają wagi, wagę z tego pola; puste pole = 25 kg, limit każdego gabarytu wg ShipX. Wymiary i wagę można zmienić przy zamówieniu |
+| Sposób nadania | Odbiór przez kuriera albo PaczkoPunkt. Ustawienie „nadanie w paczkomacie” wtyczka zamienia przy kurierze na odbiór przez kuriera. Usługa alkoholowa zawsze wysyła z odbiorem przez kuriera |
+| Token, ID organizacji, tryb API | Jak przy paczkomacie, wpisywane osobno w każdej metodzie |
+
+Przy kurierze wtyczka:
+
+- nie pokazuje mapy w kasie i nie wymaga punktu (adres dostawy sprawdza HikaShop)
+- wysyła do InPost adres dostawy zamówienia: ulica z numerem w `line1`, przy usłudze alkoholowej osobno ulica i numer domu (numer brany z końca pola „ulica”, np. „3 Maja 15 m. 2” → „3 Maja” + „15 m. 2”; gdy go tam nie ma, z drugiej linii adresu, a gdy nie ma i tam, przesyłka nie powstaje i panel prosi o poprawienie adresu)
+- wpisuje numer zamówienia w opis przesyłki (`comments`)
+- podpowiada w formularzu „Utwórz przesyłkę” wagę zamówienia z HikaShopa i przypomina, żeby porównać wymiary i wagę z gotową paczką
+- wysyła jedną paczkę na przesyłkę
+- bez pobrania i bez ubezpieczenia; kuriera po paczki zamawia się w Managerze Paczek
+
+**Strefa:** w metodzie kurierskiej ustaw strefę Polska (**Strefa → Kraj → Poland**). Wtyczka zawsze wysyła do InPost kraj PL, więc bez strefy klient z zagranicy mógłby wybrać kuriera, a jego adres trafiłby do InPost jako polski.
+
 ## Konfiguracja ShipX API
 
 ### Pobranie danych autoryzacyjnych
@@ -120,6 +150,8 @@ Od 4.2.23 adres serwera aktualizacji w manifeście nie zawiera tego słowa dosł
 3. Przejdź do: Moje konto → API
 4. Skopiuj **Token** i **ID organizacji**
 5. Doładuj konto wirtualnie w zakładce Płatności
+
+Konto sandbox zwykle nie ma umowy na kuriera standard i ShipX odrzuca taką przesyłkę (`missing_trucker_id`). W trybie Sandbox wtyczka wysyła ją wtedy drugi raz jako `inpost_courier_c2c`, z tymi samymi danymi, i pisze o tym w panelu, więc cały proces z etykietą da się sprawdzić bez umowy. Na produkcji tego nie robi. Kuriera z alkoholem tak sprawdzić się nie da.
 
 #### Środowisko Produkcyjne
 
@@ -133,7 +165,7 @@ Od 4.2.23 adres serwera aktualizacji w manifeście nie zawiera tego słowa dosł
 2. Jeśli zamówienie ma wysyłkę InPost, zobaczysz sekcję "InPost ShipX (Admin)"
 3. Kliknij **"Utwórz przesyłkę InPost"**
 4. InPost potwierdza przesyłkę sam, po kilku sekundach. Osobnego kroku opłacania nie ma
-5. Gdy przesyłka jest gotowa, **"Pobierz etykietę"** zwraca plik PDF
+5. Gdy przesyłka jest gotowa, **"Pobierz etykietę"** zwraca plik PDF (gdy InPost odrzucił płatność, bo na koncie brakuje środków, panel pisze o tym wprost: po doładowaniu konta użyj „Utwórz ponownie”)
 
 ### Zabezpieczenie przed drugą przesyłką
 
@@ -202,7 +234,7 @@ administrator/logs/inpost_hika_debug.php
 
 Logowane są: wybór paczkomatu, zapis do bazy, potwierdzenie zamówienia, wywołania API ShipX.
 
-Plik ma rozszerzenie `.php` i zaczyna się od `die()`, tak jak dzienniki samej Joomli. W dzienniku są dane odbiorców (imię, e-mail, telefon), a katalog dzienników bywa dostępny z sieci: zwykły plik `.log` dałoby się pobrać przeglądarką. Dziennik czyta się przez FTP albo menedżer plików. Wersje do 4.2.21 pisały do `inpost_hika_debug.log`; przy pierwszym zapisie wtyczka przenosi jego treść do nowego pliku i stary usuwa. Jeśli debugowanie jest wyłączone, stary plik trzeba usunąć ręcznie.
+Plik ma rozszerzenie `.php` i zaczyna się od `die()`, tak jak dzienniki samej Joomli. Od 4.3.0 dziennik nie zapisuje danych odbiorców ani nadawcy (imienia, e-maila, telefonu, adresu): przesyłkę rozpoznaje się po numerze zamówienia, numerze przesyłki i numerze nadania. Starsze wersje te dane zapisywały, a katalog dzienników bywa dostępny z sieci: zwykły plik `.log` dałoby się pobrać przeglądarką. Dziennik czyta się przez FTP albo menedżer plików. Wersje do 4.2.21 pisały do `inpost_hika_debug.log`; przy pierwszym zapisie wtyczka przenosi jego treść do nowego pliku i stary usuwa. Jeśli debugowanie jest wyłączone, stary plik trzeba usunąć ręcznie.
 
 ### Debug na zapleczu
 Gdy włączony, wyświetla pełne odpowiedzi API bezpośrednio w panelu admina (przydatne do diagnozowania problemów).
@@ -224,7 +256,7 @@ php tests/run.php
 
 `build.php` pakuje dokładnie to, co wymienia manifest, do `build/plg_inpost_hikashop-<wersja>.zip`.
 
-Testy chodzą po prawdziwej instalacji Joomli z HikaShopem (ścieżka w zmiennej `JOOMLA_PATH`), z wtyczką zainstalowaną z tej paczki. Zakładają fikcyjnego klienta i zamówienia bez pozycji, a na końcu je kasują. Nie wysyłają poczty i nie łączą się z InPost: wywołania ShipX są podstawione.
+Testy chodzą po prawdziwej instalacji Joomli z HikaShopem (ścieżka w zmiennej `JOOMLA_PATH`), z wtyczką zainstalowaną z tej paczki. Zakładają fikcyjnego klienta i zamówienia bez pozycji, a na końcu je kasują. Nie wysyłają poczty i nie łączą się z InPost: wywołania ShipX są podstawione, a prawdziwe żądania HTTP (nagłówki, kody odpowiedzi, brak połączenia) idą do atrapy ShipX, którą testy uruchamiają na 127.0.0.1 (`tests/atrapa-shipx.php`).
 
 ## Struktura plików (Joomla 5/6)
 

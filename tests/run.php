@@ -24,8 +24,29 @@ use Joomla\CMS\Plugin\PluginHelper;
 use Joomla\Database\DatabaseInterface;
 use Pablop76\Plugin\HikashopShipping\InpostHika\Extension\InpostHika;
 
-$zdane = 0;
-$bledy = 0;
+$zdane     = 0;
+$bledy     = 0;
+$pominiete = 0;
+
+// Wolny port na atrapę ShipX (sekcja 14). Adres musi być znany przed deklaracją WtyczkaTestowa.
+$gniazdo = stream_socket_server('tcp://127.0.0.1:0');
+define('INPOST_ATRAPA_URL', 'http://' . stream_socket_get_name($gniazdo, false));
+fclose($gniazdo);
+
+/**
+ * Komunikaty Joomli z kolejki (kolejka zostaje opróżniona).
+ *
+ * @return array{tekst: string, typy: list<string>}
+ */
+function kolejka(): array
+{
+    $k = Factory::getApplication()->getMessageQueue(true);
+
+    return [
+        'tekst' => implode(' | ', array_map(static fn ($m) => (string) $m['message'], $k)),
+        'typy'  => array_values(array_unique(array_map(static fn ($m) => (string) $m['type'], $k))),
+    ];
+}
 
 function wynik(string $opis, bool $ok, string $szczegol = ''): void
 {
@@ -52,6 +73,13 @@ function naglowek(string $tytul): void
  */
 final class WtyczkaTestowa extends InpostHika
 {
+    // Adresy ShipX podmienione na atrapę na tym komputerze: nawet prawdziwe callShipXApi nie dojdzie do InPost.
+    const SHIPX_API_URL = INPOST_ATRAPA_URL . '/prod';
+    const SHIPX_API_URL_SANDBOX = INPOST_ATRAPA_URL . '/sandbox';
+
+    /** true = prawdziwe callShipXApi (curl) do atrapy ShipX zamiast podstawionych odpowiedzi */
+    public bool $siec = false;
+
     /** @var list<array{metoda: string, adres: string}> */
     public array $wywolaniaApi = [];
 
@@ -80,6 +108,10 @@ final class WtyczkaTestowa extends InpostHika
     protected function callShipXApi($method, $endpoint, $data = null, $shippingParams = null, $rawResponse = false)
     {
         $this->wywolaniaApi[] = ['metoda' => (string) $method, 'adres' => (string) $endpoint];
+
+        if ($this->siec) {
+            return parent::callShipXApi($method, $endpoint, $data, $shippingParams, $rawResponse);
+        }
 
         if ($method === 'POST') {
             $this->danePost[] = $data;
@@ -142,9 +174,29 @@ final class WtyczkaTestowa extends InpostHika
         return $this->releaseShipmentClaim($orderId, $claim);
     }
 
-    public function utworz($order, $kod, $parametry)
+    public function utworz($order, $kod, $parametry, $rozmiar = 'small')
     {
-        $this->handleCreateShipment($order, $kod, $parametry, 'small');
+        $this->handleCreateShipment($order, $kod, $parametry, $rozmiar);
+    }
+
+    public function api($metoda, $adres, $dane, $parametry, $surowa = false)
+    {
+        return $this->callShipXApi($metoda, $adres, $dane, $parametry, $surowa);
+    }
+
+    public function parametryMetody($order)
+    {
+        return $this->getShippingParamsForOrder($order);
+    }
+
+    public function utworzKuriera($order, $parametry, array $paczka)
+    {
+        $this->handleCreateShipment($order, '', $parametry, '', $paczka);
+    }
+
+    public function adresOdbiorcy($adres, $usluga)
+    {
+        return $this->buildReceiverAddress($adres, $usluga);
     }
 
     public function odtworz($order, $parametry)
@@ -173,6 +225,42 @@ function nowaWtyczka(): WtyczkaTestowa
     $dispatcher = Factory::getContainer()->get('dispatcher');
 
     return new WtyczkaTestowa($dispatcher, ['name' => 'inpost_hika', 'type' => 'hikashopshipping']);
+}
+
+// Tryb pomocniczy w osobnym procesie, dla ścieżek kończących się exit/die (odmowa przy złym
+// tokenie formularza, wysłanie PDF etykiety). Wywołuje go sekcja 12 i 13, bez przygotowania danych.
+//   php tests/run.php --proces akcja <akcja> <id zamówienia> <0|1 token>
+//   php tests/run.php --proces etykieta <id zamówienia>
+if (($argv[1] ?? '') === '--proces') {
+    $w = nowaWtyczka();
+    $w->parametryDostawy = (object) ['enable_shipx' => 1, 'require_confirmed' => 0, 'shipx_token' => 't', 'shipx_organization_id' => '1', 'api_mode' => 'sandbox'];
+
+    if (($argv[2] ?? '') === 'etykieta') {
+        $w->odpowiedzSurowa = "%PDF-1.4\natrapa etykiety\n%%EOF";
+        $w->etykieta((object) ['order_id' => (int) ($argv[3] ?? 0)], $w->parametryDostawy);
+        echo 'BEZ-PDF';
+        exit(1);
+    }
+
+    $w->odpowiedziPost  = [(object) ['error' => 'validation_failed', '_httpCode' => 400]];
+    $w->odpowiedzDelete = (object) ['status' => 'cancelled', '_httpCode' => 200];
+    register_shutdown_function(static function () use ($w): void {
+        echo PHP_EOL . 'API:' . count($w->wywolaniaApi);
+    });
+
+    $we = Factory::getApplication()->getInput();
+    $we->set('inpost_action', (string) ($argv[3] ?? ''));
+    $we->set('order_id', (int) ($argv[4] ?? 0));
+    $we->set('locker_name', 'KRA010M');
+    if (($argv[5] ?? '0') === '1') {
+        $we->post->set(Joomla\CMS\Session\Session::getFormToken(), '1');
+    }
+
+    ob_start();
+    $w->onAfterOrderProductsListingDisplay(hikashop_get('class.order')->get((int) ($argv[4] ?? 0)), 'order_back_show');
+    ob_end_clean();
+    echo 'AKCJA-WYKONANA';
+    exit(0);
 }
 
 // --- przygotowanie ---------------------------------------------------
@@ -638,6 +726,27 @@ $komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'],
 wynik('błąd etykiety: komunikat zawiera opis od InPost', str_contains($komunikaty, 'Etykieta &lt;b&gt;niedostępna&lt;/b&gt;'), $komunikaty);
 wynik('błąd etykiety: HTML z odpowiedzi nie trafia do komunikatu', !str_contains($komunikaty, '<b>'), $komunikaty);
 
+// Odpowiedzi sandboxu ShipX (17.12.2026), gdy na koncie skończyły się środki: przesyłka stoi na offer_selected.
+$transakcja = static fn (string $blad): array => [(object) ['status' => 'failure', 'details' => (object) ['status' => 422, 'error' => $blad]]];
+foreach ([
+    'brak środków'                          => [(object) ['status' => 'offer_selected', 'transactions' => $transakcja('debt_collection')], true],
+    'inny błąd płatności'                   => [(object) ['status' => 'offer_selected', 'transactions' => $transakcja('inny')], false],
+    'przetwarzanie, bez transakcji'         => [(object) ['status' => 'created', 'transactions' => []], false],
+    'opłacona za drugim razem'              => [(object) ['status' => 'confirmed', 'transactions' => $transakcja('debt_collection')], false],
+    'brak odpowiedzi o przesyłce'           => [null, false],
+] as $opis => [$stanPrzesylki, $oSrodkach]) {
+    $w = nowaWtyczka();
+    $w->odpowiedzSurowa = '{"status":400,"error":"invalid_action","message":"shipment_status_incorrect"}';
+    $w->odpowiedzGet    = $stanPrzesylki;
+    $w->etykieta($zamowienie, $parametry);
+    $komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
+    wynik(
+        'etykieta niegotowa, ' . $opis . ': ' . ($oSrodkach ? 'panel pisze o środkach, bez „odczekaj”' : 'zwykły komunikat „odczekaj”'),
+        str_contains($komunikaty, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_LABEL_NO_FUNDS')) === $oSrodkach && str_contains($komunikaty, 'odczekaj') !== $oSrodkach,
+        $komunikaty
+    );
+}
+
 // Rezerwacja.
 $ustawNumer($idShipx, 'pending:' . (time() - 60));
 $w = nowaWtyczka();
@@ -739,6 +848,7 @@ if (is_file($plikHistorii)) {
     );
     wynik('historia HikaShopa: poza piktogramem część tekstowa jest taka jak u klienta', $tekstKopii === str_replace($piktogram . ' ', '', $tekst));
 } else {
+    $pominiete++;
     echo '  (pominięto historię: w tej witrynie nie ma wtyczki „Historia e-maili” HikaShopa)' . PHP_EOL;
 }
 
@@ -903,13 +1013,13 @@ foreach (['pl-PL', 'en-GB'] as $jezyk) {
 
     foreach ($klucze as $klucz) {
         // Klucze składane w kodzie (np. ..._SIZE_ + rozmiar) kończą się przedrostkiem.
-        if (preg_match('/_(SIZE|ST)$/', $klucz)) {
+        if (preg_match('/_(SIZE|ST|COURIER)$/', $klucz)) {
             continue;
         }
 
         // Plik angielski ma część starych wpisów bez przedrostka wtyczki: sprawdzamy w nim
         // tylko teksty dodane od 4.2.22 (rezerwacja, kasa, mapa).
-        if ($jezyk === 'en-GB' && !preg_match('/_(PENDING|CREATE_UNKNOWN|RECREATE|ALERT_SELECT_POINT|INVALID_POINT|MAP_LOAD_FAILED|CLOSE_MAP|STATUS_NOT_ALLOWED|NO_LOCKER_ADMIN)/', $klucz)) {
+        if ($jezyk === 'en-GB' && !preg_match('/_(PENDING|CREATE_UNKNOWN|RECREATE|ALERT_SELECT_POINT|INVALID_POINT|MAP_LOAD_FAILED|CLOSE_MAP|STATUS_NOT_ALLOWED|NO_LOCKER_ADMIN|DELIVERY_|COURIER_|LABEL_NO_FUNDS)/', $klucz)) {
             continue;
         }
 
@@ -942,6 +1052,7 @@ try {
         'HTTP ' . $odpowiedz->getStatusCode()
     );
 } catch (Throwable $blad) {
+    $pominiete++;
     echo '  POMINIĘTE pod tym adresem jest plik aktualizacji tej wtyczki (brak sieci: ' . $blad->getMessage() . ')' . PHP_EOL;
 }
 
@@ -994,8 +1105,818 @@ wynik('własny serwer wtyczki zostaje przypisany', $powiazany($wlasny, $idWtyczk
 wynik('drugie uruchomienie skryptu niczego już nie zmienia', $skrypt->detachFromSharedUpdateSite() === 0 && $powiazany($wlasny, $idWtyczki));
 wynik('przed odinstalowaniem skrypt niczego nie rusza', $skrypt->preflight('uninstall', null) === true && $powiazany($wlasny, $idWtyczki));
 
+// --- 8. Kurier pod adres ----------------------------------------------------
+
+naglowek('8. Kurier pod adres (usługa standard i alkohol)');
+
+$parametryKuriera = (object) array_merge((array) $parametry, [
+    'delivery_type'  => 'courier_standard',
+    'sending_method' => 'parcel_locker',
+    'default_parcel_size' => 'medium',
+    'courier_weight' => '3,5',
+]);
+$odmowaWalidacji = static fn (): object => (object) ['error' => 'validation_failed', '_httpCode' => 400];
+
+$ustawNumer($idShipx, null);
+$zamowienie = $orderClass->get($idShipx);
+
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zamowienie, $parametryKuriera, []);
+$app->getMessageQueue(true);
+$dane = $w->danePost[0] ?? [];
+
+wynik('kurier: usługa inpost_courier_standard', ($dane['service'] ?? null) === 'inpost_courier_standard', var_export($dane['service'] ?? null, true));
+wynik(
+    'kurier: adres odbiorcy z zamówienia',
+    ($dane['receiver']['address'] ?? null) === ['city' => 'Testowo', 'post_code' => '00-001', 'country_code' => 'PL', 'line1' => 'Testowa 1'],
+    json_encode($dane['receiver']['address'] ?? null, JSON_UNESCAPED_UNICODE)
+);
+wynik(
+    'kurier: wymiary gabarytu B z domyślnego rozmiaru paczki, waga z ustawień metody (przecinek w wadze)',
+    ($dane['parcels'] ?? null) === [['id' => '#1', 'dimensions' => ['length' => 380.0, 'width' => 640.0, 'height' => 190.0], 'weight' => ['amount' => 3.5]]],
+    json_encode($dane['parcels'] ?? null)
+);
+wynik(
+    'kurier: bez punktu i bez reference, numer zamówienia w comments',
+    !isset($dane['custom_attributes']['target_point']) && !isset($dane['reference']) && ($dane['comments'] ?? '') === 'Zamówienie #' . $idShipx
+);
+wynik('kurier: nadanie w paczkomacie zamienione na odbiór przez kuriera', ($dane['custom_attributes']['sending_method'] ?? null) === 'dispatch_order');
+
+// Wymiary wpisane przy zamówieniu wygrywają z gabarytem z ustawień metody; puste pola biorą gabaryt.
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zamowienie, $parametryKuriera, ['length' => 600.0, 'width' => 0.0, 'height' => 0.0, 'weight' => 12.25]);
+$app->getMessageQueue(true);
+
+wynik(
+    'kurier: wymiary z formularza zamówienia mają pierwszeństwo',
+    ($w->danePost[0]['parcels'][0]['dimensions'] ?? null) === ['length' => 600.0, 'width' => 640.0, 'height' => 190.0]
+        && ($w->danePost[0]['parcels'][0]['weight']['amount'] ?? null) === 12.25,
+    json_encode($w->danePost[0]['parcels'] ?? null)
+);
+
+// Każdy gabaryt ma swoją wysokość; rozmiar spoza listy daje A.
+foreach (['small' => 80.0, 'large' => 410.0, 'huge' => 80.0] as $rozmiar => $wysokosc) {
+    $w = nowaWtyczka();
+    $w->odpowiedziPost = [$odmowaWalidacji()];
+    $w->utworzKuriera($zamowienie, (object) array_merge((array) $parametryKuriera, ['default_parcel_size' => $rozmiar]), []);
+    $app->getMessageQueue(true);
+    wynik("kurier: rozmiar „{$rozmiar}” daje wysokość {$wysokosc} mm", ($w->danePost[0]['parcels'][0]['dimensions'] ?? null) === ['length' => 380.0, 'width' => 640.0, 'height' => $wysokosc], json_encode($w->danePost[0]['parcels'] ?? null));
+}
+
+// Własne wymiary metody zastępują gabaryt, każde pole osobno; puste i błędne zostawiają gabaryt.
+foreach ([
+    'komplet'      => [['courier_length' => '400', 'courier_width' => '300', 'courier_height' => '150,5'], ['length' => 400.0, 'width' => 300.0, 'height' => 150.5]],
+    'tylko wysokość' => [['courier_length' => '', 'courier_width' => 'abc', 'courier_height' => '330'], ['length' => 380.0, 'width' => 640.0, 'height' => 330.0]],
+] as $opis => [$wlasne, $oczekiwane]) {
+    $w = nowaWtyczka();
+    $w->odpowiedziPost = [$odmowaWalidacji()];
+    $w->utworzKuriera($zamowienie, (object) array_merge((array) $parametryKuriera, $wlasne), []);
+    $app->getMessageQueue(true);
+    wynik('kurier, własne wymiary metody (' . $opis . ') zamiast gabarytu B', ($w->danePost[0]['parcels'][0]['dimensions'] ?? null) === $oczekiwane, json_encode($w->danePost[0]['parcels'] ?? null));
+}
+$w = nowaWtyczka();
+$w->parametryDostawy = (object) array_merge((array) $parametryKuriera, ['courier_height' => '330']);
+wynik('kurier, własna wysokość metody: formularz zamówienia ją podpowiada', str_contains($rysuj($w, $zamowienie, 'order_back_show'), 'name="parcel_height" value="330"'));
+
+// Bez wagi w ustawieniach (puste albo bzdura): 25 kg, limit gabarytu; formularz zamówienia podpowiada to samo.
+foreach (['', 'abc', '0'] as $wagaUstawien) {
+    $bezWagi                 = clone $parametryKuriera;
+    $bezWagi->courier_weight = $wagaUstawien;
+    $w = nowaWtyczka();
+    $w->odpowiedziPost = [$odmowaWalidacji()];
+    $w->utworzKuriera($zamowienie, $bezWagi, []);
+    $app->getMessageQueue(true);
+    wynik('kurier, waga w ustawieniach ' . var_export($wagaUstawien, true) . ': do InPost idzie 25 kg', ($w->danePost[0]['parcels'][0]['weight'] ?? null) === ['amount' => 25.0], json_encode($w->danePost[0]['parcels'] ?? null));
+}
+$w = nowaWtyczka();
+$w->parametryDostawy = $bezWagi;
+wynik('kurier bez wagi w ustawieniach, panel: pole wagi z 25', str_contains($rysuj($w, $zamowienie, 'order_back_show'), 'name="parcel_weight" value="25"'));
+
+// Waga zamówienia z HikaShopa (12 win = 15,6 kg) wygrywa z wagą z ustawień metody; jednostki przeliczane na kg.
+foreach ([['15.600', 'kg', 15.6], ['1300', 'g', 1.3], ['33.07', 'lb', 15.0], ['0', 'kg', 3.5], [null, null, 3.5]] as [$waga, $jednostka, $oczekiwana]) {
+    $zWaga                    = clone $zamowienie;
+    $zWaga->order_weight      = $waga;
+    $zWaga->order_weight_unit = $jednostka;
+    $w = nowaWtyczka();
+    $w->odpowiedziPost = [$odmowaWalidacji()];
+    $w->utworzKuriera($zWaga, $parametryKuriera, []);
+    $app->getMessageQueue(true);
+    wynik('kurier, waga zamówienia ' . var_export($waga, true) . ' ' . var_export($jednostka, true) . ': do InPost idzie ' . $oczekiwana . ' kg', ($w->danePost[0]['parcels'][0]['weight'] ?? null) === ['amount' => $oczekiwana], json_encode($w->danePost[0]['parcels'] ?? null));
+}
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametryKuriera;
+$zWaga = clone $zamowienie;
+$zWaga->order_weight = '15.600';
+$zWaga->order_weight_unit = 'kg';
+$html = $rysuj($w, $zWaga, 'order_back_show');
+wynik('kurier, waga zamówienia: formularz podpowiada 15.6 zamiast wagi z ustawień', str_contains($html, 'name="parcel_weight" value="15.6"'));
+wynik(
+    'kurier, formularz: etykieta wagi bez dopisku z ustawień metody',
+    str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_WEIGHT') . ': <input') && !str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_DEFAULT_WEIGHT'))
+);
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zWaga, $parametryKuriera, ['weight' => 18.0]);
+$app->getMessageQueue(true);
+wynik('kurier, waga wpisana w formularzu wygrywa z wagą zamówienia', ($w->danePost[0]['parcels'][0]['weight'] ?? null) === ['amount' => 18.0], json_encode($w->danePost[0]['parcels'] ?? null));
+
+// Usługa alkoholowa: ulica i numer domu osobno, bez sending_method i numeru paczki.
+$parametryAlkohol                = clone $parametryKuriera;
+$parametryAlkohol->delivery_type = 'courier_alcohol';
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zamowienie, $parametryAlkohol, []);
+$app->getMessageQueue(true);
+$dane = $w->danePost[0] ?? [];
+
+wynik('alkohol: usługa inpost_courier_alcohol', ($dane['service'] ?? null) === 'inpost_courier_alcohol');
+wynik(
+    'alkohol: ulica i numer domu osobno',
+    ($dane['receiver']['address']['street'] ?? null) === 'Testowa' && ($dane['receiver']['address']['building_number'] ?? null) === '1' && !isset($dane['receiver']['address']['line1']),
+    json_encode($dane['receiver']['address'] ?? null, JSON_UNESCAPED_UNICODE)
+);
+wynik('alkohol: bez sending_method i bez numeru paczki', !isset($dane['custom_attributes']) && !isset($dane['parcels'][0]['id']), json_encode($dane));
+
+// Odpowiedzi sandboxu ShipX (17.12.2026) dla konta bez umowy kurierskiej i bez usługi alkoholowej.
+$w = nowaWtyczka();
+$w->odpowiedziPost = [(object) ['status' => 400, 'error' => 'missing_trucker_id', 'message' => 'trucker_ID_is_not_set_for_organization', '_httpCode' => 400]];
+$w->utworzKuriera($zamowienie, (object) array_merge((array) $parametryKuriera, ['api_mode' => 'production']), []);
+$komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
+wynik('produkcja, konto bez umowy kurierskiej: zrozumiały komunikat', str_contains($komunikaty, 'umowy na przesyłki kurierskie'), $komunikaty);
+wynik('produkcja, konto bez umowy kurierskiej: bez drugiej próby jako C2C', $w->ileWywolan('POST') === 1);
+
+// W sandboxie ta sama przesyłka idzie drugi raz jako C2C; inna odmowa nie uruchamia drugiej próby.
+$w = nowaWtyczka();
+$w->odpowiedziPost = [
+    (object) ['status' => 400, 'error' => 'missing_trucker_id', '_httpCode' => 400],
+    (object) ['id' => 5559001, 'status' => 'created', '_httpCode' => 201],
+];
+$w->utworzKuriera($zamowienie, $parametryKuriera, []);
+$komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
+wynik(
+    'sandbox bez umowy kurierskiej: druga próba to te same dane jako C2C',
+    count($w->danePost) === 2 && $w->danePost[1] === array_merge($w->danePost[0], ['service' => 'inpost_courier_c2c']),
+    json_encode($w->danePost, JSON_UNESCAPED_UNICODE)
+);
+wynik('sandbox bez umowy kurierskiej: numer przesyłki C2C zapisany', (string) $numerPrzesylki($idShipx) === '5559001');
+wynik('sandbox bez umowy kurierskiej: panel mówi o C2C, bez błędu o umowie', str_contains($komunikaty, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_SANDBOX_C2C')) && !str_contains($komunikaty, 'trucker ID'), $komunikaty);
+$ustawNumer($idShipx, null);
+
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zamowienie, $parametryKuriera, []);
+$app->getMessageQueue(true);
+wynik('sandbox, inna odmowa: bez drugiej próby jako C2C', $w->ileWywolan('POST') === 1);
+
+$w = nowaWtyczka();
+$w->odpowiedziPost = [(object) ['status' => 400, 'error' => 'validation_failed', 'details' => (object) ['service' => ['unavailable']], '_httpCode' => 400]];
+$w->utworzKuriera($zamowienie, $parametryAlkohol, []);
+$komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
+wynik('usługa niedostępna na koncie: zrozumiały komunikat', str_contains($komunikaty, 'nie jest dostępna na tym koncie'), $komunikaty);
+wynik('po odmowie usługi rezerwacja jest zwolniona', $numerPrzesylki($idShipx) === null);
+
+$w = nowaWtyczka();
+$przypadki = [
+    'Długa 5'              => ['Długa', '5'],
+    'Długa 5 / 3'          => ['Długa', '5 / 3'],
+    'Kwiatowa 5a/12'       => ['Kwiatowa', '5a/12'],
+    '3 Maja 15 m. 2'       => ['3 Maja', '15 m. 2'],
+    'ul. 11 Listopada 5'   => ['ul. 11 Listopada', '5'],
+    'Al. Jana Pawła II 10' => ['Al. Jana Pawła II', '10'],
+];
+
+foreach ($przypadki as $ulica => [$oczekiwanaUlica, $oczekiwanyNumer]) {
+    $a = $w->adresOdbiorcy((object) ['address_street' => $ulica, 'address_city' => 'Testowo', 'address_post_code' => '00001'], 'inpost_courier_alcohol');
+    wynik(
+        'alkohol: „' . $ulica . '” → „' . $oczekiwanaUlica . '” + „' . $oczekiwanyNumer . '”',
+        ($a['street'] ?? null) === $oczekiwanaUlica && ($a['building_number'] ?? null) === $oczekiwanyNumer,
+        json_encode($a, JSON_UNESCAPED_UNICODE)
+    );
+}
+
+$a = $w->adresOdbiorcy((object) ['address_street' => 'Wólka', 'address_street2' => '12', 'address_city' => 'Testowo', 'address_post_code' => '00-001'], 'inpost_courier_alcohol');
+wynik('alkohol: numer z drugiej linii, gdy w ulicy go nie ma', ($a['street'] ?? null) === 'Wólka' && ($a['building_number'] ?? null) === '12', json_encode($a, JSON_UNESCAPED_UNICODE));
+
+// Ulica bez numeru: przesyłki z niepełnym adresem nie wysyłamy. Ulicę wpisuje klient,
+// więc znaczniki HTML z niej nie mogą trafić do komunikatu w zapleczu.
+$pdo->prepare("UPDATE {$prefix}hikashop_address SET address_street = 'Wólka <b>dom</b>' WHERE address_id = :id")->execute([':id' => $idAdresu]);
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zamowienie, $parametryAlkohol, []);
+$komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
+$pdo->prepare("UPDATE {$prefix}hikashop_address SET address_street = 'Testowa 1' WHERE address_id = :id")->execute([':id' => $idAdresu]);
+
+wynik('alkohol, ulica bez numeru: InPost nie jest wołany', $w->ileWywolan('POST') === 0);
+wynik('alkohol, ulica bez numeru: administrator czyta o adresie', str_contains($komunikaty, Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_NO_ADDRESS', 'Wólka &lt;b&gt;dom&lt;/b&gt;')), $komunikaty);
+wynik('alkohol, ulica bez numeru: HTML z adresu nie trafia do komunikatu', !str_contains($komunikaty, '<b>'), $komunikaty);
+
+// Panel zamówienia: formularz z wymiarami, bez ramki i ostrzeżenia o paczkomacie.
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametryKuriera;
+$html = $rysuj($w, $zamowienie, 'order_back_show');
+
+wynik('kurier, panel: formularz z wymiarami zamiast rozmiaru A/B/C', str_contains($html, 'create_shipment') && str_contains($html, 'name="parcel_weight" value="3.5"') && str_contains($html, 'name="parcel_height" value="190"') && !str_contains($html, 'parcel_size'));
+wynik('kurier, panel: bez ramki i bez ostrzeżenia o paczkomacie', !str_contains($html, 'inpost_locker_info') && !str_contains($html, 'inpost_locker_missing'));
+wynik('kurier, panel: podpowiedź, żeby sprawdzić wymiary i wagę gotowej paczki', str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_CHECK_PARCEL')));
+wynik('kurier, panel: znaczniki div są zrównoważone', $zrownowazony($html));
+
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametryKuriera;
+wynik('kurier, wiadomość: wtyczka niczego nie dopisuje', $rysuj($w, $zamowienie, 'email_notification_html') === '');
+
+// Kasa: metoda kurierska (tymczasowa, nieopublikowana kopia metody InPost).
+$metoda = $pdo->query("SELECT * FROM {$prefix}hikashop_shipping WHERE shipping_id = {$idMetody}")->fetch(PDO::FETCH_ASSOC);
+unset($metoda['shipping_id']);
+$metoda['shipping_name']      = 'TEST kurier ' . $znacznik;
+$metoda['shipping_published'] = 0;
+$metoda['shipping_params']    = serialize((object) ['delivery_type' => 'courier_standard']);
+$pdo->prepare(
+    "INSERT INTO {$prefix}hikashop_shipping (" . implode(', ', array_keys($metoda)) . ') VALUES (:' . implode(', :', array_keys($metoda)) . ')'
+)->execute($metoda);
+$idKuriera = (int) $pdo->lastInsertId();
+
+register_shutdown_function(static function () use ($pdo, $prefix, $idKuriera): void {
+    $pdo->prepare("DELETE FROM {$prefix}hikashop_shipping WHERE shipping_id = :id")->execute([':id' => $idKuriera]);
+});
+
+$app->setUserState('hikashop.inpost_locker', $paczkomat);
+$kurierskie                    = $budujZamowienie();
+$kurierskie->order_shipping_id = $idKuriera;
+[$idKurierskiego, $wierszKurierski] = $zapiszZamowienie($kurierskie);
+$app->getMessageQueue(true);
+
+wynik('kasa, kurier: zamówienie bez punktu odbioru powstaje', $idKurierskiego > 0);
+wynik(
+    'kasa, kurier: zamówienie nie dostaje paczkomatu z sesji',
+    empty($wierszKurierski['inpost_locker']) && !str_contains((string) $wierszKurierski['order_shipping_params'], $kod),
+    json_encode($wierszKurierski, JSON_UNESCAPED_UNICODE)
+);
+
+if ($idKurierskiego > 0) {
+    // HikaShop podaje metody jako listę numerowaną od zera (classes/cart.php): wtyczka musi
+    // znaleźć swoją po shipping_id. Druga próba (paczkomat) pokazuje, że test umie upaść.
+    $lockerZamowienia = static function (int $id) use ($pdo, $prefix) {
+        $q = $pdo->prepare("SELECT inpost_locker FROM {$prefix}hikashop_order WHERE order_id = :id");
+        $q->execute([':id' => $id]);
+
+        return $q->fetchColumn();
+    };
+    $metodyKoszyka = static fn (string $typ): array => [
+        (object) ['shipping_id' => $idMetody, 'shipping_params' => (object) ['delivery_type' => 'locker']],
+        (object) ['shipping_id' => $idKuriera, 'shipping_params' => (object) ['delivery_type' => $typ]],
+    ];
+
+    $app->setUserState('hikashop.inpost_locker', $paczkomat);
+    $doPotwierdzenia = $orderClass->get($idKurierskiego);
+    $metody          = $metodyKoszyka('courier_standard');
+    nowaWtyczka()->onAfterOrderConfirm($doPotwierdzenia, $metody, $idKuriera);
+
+    wynik('potwierdzenie, kurier: paczkomat z sesji nie trafia do zamówienia', empty($lockerZamowienia($idKurierskiego)));
+
+    $doPotwierdzenia = $orderClass->get($idKurierskiego);
+    $metody          = $metodyKoszyka('locker');
+    nowaWtyczka()->onAfterOrderConfirm($doPotwierdzenia, $metody, $idKuriera);
+
+    wynik('potwierdzenie, paczkomat: ten sam przebieg zapisuje punkt (kontrola testu)', $lockerZamowienia($idKurierskiego) === $paczkomat);
+}
+
+$app->setUserState('hikashop.inpost_locker', '');
+
+// --- 9. Ustawienia metody ---------------------------------------------------
+
+naglowek('9. Ustawienia metody: wartości domyślne, ustawienia z metody zamówienia, aktualizacja wtyczki');
+
+$domyslna = new stdClass();
+$w        = nowaWtyczka();
+$w->getShippingDefaultValues($domyslna);
+$ust = $domyslna->shipping_params;
+
+wynik(
+    'nowa metoda: paczkomat, ShipX wyłączony, produkcja, gabaryt A, nadanie w paczkomacie, debug wyłączony',
+    $domyslna->shipping_type === 'inpost_hika' && $ust->delivery_type === 'locker' && (int) $ust->enable_shipx === 0
+        && $ust->api_mode === 'production' && $ust->default_parcel_size === 'small' && $ust->sending_method === 'parcel_locker' && (int) $ust->debug === 0,
+    json_encode($ust)
+);
+wynik('nowa metoda: bez tokenu i ID organizacji', $ust->shipx_token === '' && $ust->shipx_organization_id === '');
+
+$spozaListy = [];
+
+foreach ($w->pluginConfig as $klucz => $definicja) {
+    if (($definicja[1] ?? '') === 'list' && isset($ust->$klucz) && !isset($definicja[2][$ust->$klucz])) {
+        $spozaListy[] = $klucz . '=' . $ust->$klucz;
+    }
+}
+
+wynik('każda wartość domyślna listy jest jedną z opcji w ustawieniach', $spozaListy === [], implode(', ', $spozaListy));
+
+// Ustawienia czytane z bazy (bez podstawienia): z metody, którą wybrano w zamówieniu.
+$ustawieniaZBazy = static function (int $idMetodyDostawy) use ($pdo, $prefix) {
+    $q = $pdo->prepare("SELECT shipping_params FROM {$prefix}hikashop_shipping WHERE shipping_id = :id");
+    $q->execute([':id' => $idMetodyDostawy]);
+    $surowe = $q->fetchColumn();
+
+    return $surowe ? unserialize($surowe) : null;
+};
+
+$w = nowaWtyczka();
+wynik('zamówienie kurierskie: ustawienia jego metody, także nieopublikowanej', ($w->parametryMetody((object) ['order_shipping_id' => $idKuriera])->delivery_type ?? '') === 'courier_standard');
+wynik('zamówienie paczkomatowe: ustawienia swojej metody, nie kurierskiej', $w->parametryMetody((object) ['order_shipping_id' => $idMetody]) == $ustawieniaZBazy($idMetody));
+
+$najstarsza = (int) $pdo->query("SELECT shipping_id FROM {$prefix}hikashop_shipping WHERE shipping_type = 'inpost_hika' AND shipping_published = 1 ORDER BY shipping_id LIMIT 1")->fetchColumn();
+wynik('zamówienie bez metody: ustawienia najstarszej opublikowanej metody InPost', $w->parametryMetody((object) ['order_shipping_id' => 0]) == ($najstarsza > 0 ? $ustawieniaZBazy($najstarsza) : new stdClass()));
+
+$obcaMetoda = (int) $pdo->query("SELECT shipping_id FROM {$prefix}hikashop_shipping WHERE shipping_type <> 'inpost_hika' LIMIT 1")->fetchColumn();
+if ($obcaMetoda > 0) {
+    wynik('metoda innej wtyczki nie jest czytana jako ustawienia InPost', $w->parametryMetody((object) ['order_shipping_id' => $obcaMetoda]) == $ustawieniaZBazy($najstarsza));
+}
+
+$w = nowaWtyczka();
+$w->parametryDostawy = (object) array_merge((array) $parametry, ['delivery_type' => 'dron']);
+$html = $rysuj($w, $orderClass->get($idShipx), 'order_back_show');
+wynik('nieznany typ dostawy (i metody sprzed 4.3.0) działa jak paczkomat', str_contains($html, 'inpost_locker_info') && str_contains($html, 'name="parcel_size"'));
+
+$w = nowaWtyczka();
+$w->parametryDostawy = (object) array_merge((array) $parametry, ['shipx_token' => '', 'shipx_organization_id' => '']);
+$html = $rysuj($w, $orderClass->get($idShipx), 'order_back_show');
+wynik('ShipX włączony bez tokenu: informacja o konfiguracji zamiast formularza, bez wywołań API', str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_API_NOT_CONFIGURED')) && !str_contains($html, 'create_shipment') && $w->wywolaniaApi === [] && $zrownowazony($html));
+
+$ustawieniaMetod = static fn (): array => $pdo->query("SELECT shipping_id, shipping_params, shipping_published FROM {$prefix}hikashop_shipping WHERE shipping_type = 'inpost_hika' ORDER BY shipping_id")->fetchAll(PDO::FETCH_ASSOC);
+$przedAktualizacja = $ustawieniaMetod();
+$skrypt->preflight('update', null);
+wynik('aktualizacja wtyczki (skrypt instalacyjny) nie zmienia ustawień metod', $ustawieniaMetod() === $przedAktualizacja);
+
+// --- 10. Kasa ---------------------------------------------------------------
+
+naglowek('10. Kasa: mapa przy paczkomacie, bez mapy przy kurierze, bez wywołań ShipX');
+
+if ($app->getDocument() === null) {
+    $app->loadDocument(); // bez execute() aplikacja nie ma dokumentu, a wtyczka dodaje do niego skrypt mapy
+}
+
+$tokenSekret = 'SEKRET-SHIPX-' . $znacznik;
+$stawka      = static fn (int $id, string $typ, array $ustawienia): object => (object) [
+    'shipping_id' => $id, 'shipping_type' => $typ, 'shipping_price' => 9.99, 'shipping_warehouse_id' => 0, 'shipping_params' => (object) $ustawienia,
+];
+$stawki = [
+    'paczkomat' => $stawka($idMetody, 'inpost_hika', ['delivery_type' => 'locker', 'geowidget_api' => 'v5', 'geowidget_token' => 'token-mapy', 'shipx_token' => $tokenSekret]),
+    'kurier'    => $stawka($idKuriera, 'inpost_hika', ['delivery_type' => 'courier_standard', 'shipx_token' => $tokenSekret]),
+    'inna'      => $stawka($idMetody + 1000, 'manual', []),
+];
+
+$app->setUserState('hikashop.inpost_locker', 'KRA010M - Ul. "Cicha" & <b>5</b>, Kraków');
+$koszyk = (object) ['cart_id' => 0];
+$bez    = [];
+$wiad   = [];
+$w      = nowaWtyczka();
+$w->onShippingDisplay($koszyk, $bez, $stawki, $wiad);
+$widzet  = (string) ($stawki['paczkomat']->custom_html ?? '');
+$skrypty = implode("\n", array_merge([], ...array_values(array_map('array_values', $app->getDocument()->_script))));
+
+wynik('paczkomat: wybór punktu z polem w nazwie, którą czyta HikaShop', str_contains($widzet, 'name="checkout[shipping][custom][0][' . $idMetody . '][inpost_locker]"'));
+wynik('paczkomat: HikaShop nie porównuje HTML widżetu przy zapisie kroku', ($stawki['paczkomat']->custom_html_ignore_cache ?? false) === true && ($stawki['paczkomat']->custom_html_no_btn ?? false) === true);
+wynik('paczkomat: skrypt mapy dodany do strony', str_contains($skrypty, "var widgetId = 'inpost_widget_" . $idMetody . "';"));
+wynik('kurier: bez mapy, bez pola punktu i bez skryptu', !isset($stawki['kurier']->custom_html) && !str_contains($skrypty, "'inpost_widget_" . $idKuriera . "'"));
+wynik('metoda innej wtyczki: bez zmian', !isset($stawki['inna']->custom_html));
+wynik('ceny metod bez zmian', array_map(static fn ($s) => $s->shipping_price, $stawki) === ['paczkomat' => 9.99, 'kurier' => 9.99, 'inna' => 9.99]);
+wynik('wybrany punkt w kasie jako tekst (cudzysłów, &, bez znaczników)', str_contains($widzet, 'Ul. &quot;Cicha&quot; &amp; 5, Kraków') && !str_contains($widzet, '"Cicha"') && !str_contains($widzet, '<b>'));
+wynik('token ShipX nie trafia do kasy', !str_contains($widzet . $skrypty, $tokenSekret));
+
+$w->onShippingDisplay($koszyk, $bez, $stawki, $wiad);
+wynik('ponowne przeliczenie kasy: nadal jeden widżet', substr_count((string) $stawki['paczkomat']->custom_html, 'class="inpost-hika-widget"') === 1);
+
+$doKasy = $budujZamowienie();
+$do     = true;
+$w->onBeforeOrderCreate($doKasy, $do);
+wynik('kasa i składanie zamówienia nie wołają ShipX', $w->wywolaniaApi === [] && $do === true);
+
+$app->setUserState('hikashop.inpost_locker', '');
+kolejka();
+
+// --- 11. Dane przesyłki dla ShipX --------------------------------------------
+
+naglowek('11. Dane przesyłki: odbiorca, nadawca, telefon, gabaryt, sposób nadania, brakujące dane');
+
+$ustawNumer($idShipx, null);
+$zamowienie = $orderClass->get($idShipx);
+$email      = 'test-inpost-' . $znacznik . '@example.invalid';
+$adresPrzed = $pdo->query("SELECT address_street, address_street2, address_city, address_post_code, address_telephone FROM {$prefix}hikashop_address WHERE address_id = {$idAdresu}")->fetch(PDO::FETCH_ASSOC);
+$zmienAdres = static function (array $pola) use ($pdo, $prefix, $idAdresu): void {
+    foreach ($pola as $pole => $wartosc) {
+        $pdo->prepare("UPDATE {$prefix}hikashop_address SET {$pole} = :w WHERE address_id = :id")->execute([':w' => $wartosc, ':id' => $idAdresu]);
+    }
+};
+
+// Każda próba kończy się odmową InPost, więc rezerwacja wraca i można próbować dalej.
+$wyslij = static function (object $ustawienia, string $rozmiar = 'small', ?string $punkt = null, ?object $zam = null) use ($orderClass, $idShipx, $kod, $odmowaWalidacji): array {
+    $w = nowaWtyczka();
+    $w->odpowiedziPost = [$odmowaWalidacji()];
+    $w->utworz($zam ?? $orderClass->get($idShipx), $punkt ?? $kod, $ustawienia, $rozmiar);
+
+    return [$w, $w->danePost[0] ?? [], kolejka()];
+};
+
+[$w, $dane] = $wyslij($parametry);
+wynik('odbiorca: imię, nazwisko, e-mail i telefon z adresu, bez pustej firmy', ($dane['receiver'] ?? null) === ['first_name' => 'Jan', 'last_name' => 'Testowy', 'email' => $email, 'phone' => '600100200'], json_encode($dane['receiver'] ?? null));
+wynik('paczkomat: usługa, numer zamówienia i adres API organizacji', ($dane['service'] ?? '') === 'inpost_locker_standard' && ($dane['reference'] ?? '') === 'Zamówienie #' . $idShipx && ($w->wywolaniaApi[0]['adres'] ?? '') === '/v1/organizations/1/shipments');
+wynik('paczkomat: tylko pola trybu uproszczonego ShipX (bez pobrania i ubezpieczenia)', array_keys($dane) === ['receiver', 'parcels', 'service', 'reference', 'custom_attributes'], implode(', ', array_keys($dane)));
+wynik('niepełne dane nadawcy: sender pominięty, InPost bierze dane organizacji', !isset($dane['sender']));
+
+$zNadawca = (object) array_merge((array) $parametry, [
+    'sender_name' => 'Anna Maria Nowak', 'sender_company' => 'Sklep Testowy', 'sender_email' => 'nadawca@example.invalid', 'sender_phone' => '+48 501 502 503',
+    'sender_street' => 'Nadawcza', 'sender_building' => '7/2', 'sender_city' => 'Kraków', 'sender_postcode' => '30001',
+]);
+[, $dane] = $wyslij($zNadawca);
+wynik(
+    'nadawca: imię i nazwisko rozdzielone, telefon i kod pocztowy w formacie ShipX',
+    ($dane['sender'] ?? null) === [
+        'company_name' => 'Sklep Testowy', 'first_name' => 'Anna', 'last_name' => 'Maria Nowak', 'email' => 'nadawca@example.invalid', 'phone' => '501502503',
+        'address' => ['street' => 'Nadawcza', 'building_number' => '7/2', 'city' => 'Kraków', 'post_code' => '30-001', 'country_code' => 'PL'],
+    ],
+    json_encode($dane['sender'] ?? null, JSON_UNESCAPED_UNICODE)
+);
+[, $dane] = $wyslij((object) array_merge((array) $zNadawca, ['sender_phone' => '12 34']));
+wynik('nadawca z błędnym telefonem: sender pominięty, przesyłka idzie dalej', !isset($dane['sender']) && isset($dane['receiver']));
+
+foreach (['+48 600 100 200', '0048600100200', '0600100200', '600-100-200'] as $telefon) {
+    $zmienAdres(['address_telephone' => $telefon]);
+    [, $dane] = $wyslij($parametry);
+    wynik('telefon odbiorcy „' . $telefon . '” → 600100200', ($dane['receiver']['phone'] ?? null) === '600100200', var_export($dane['receiver']['phone'] ?? null, true));
+}
+
+$zmienAdres(['address_telephone' => '12345']);
+[$w, , $k] = $wyslij($parametry);
+$zmienAdres(['address_telephone' => $adresPrzed['address_telephone']]);
+wynik('telefon, którego nie da się sprowadzić do 9 cyfr: InPost nie jest wołany, błąd o telefonie', $w->ileWywolan('POST') === 0 && str_contains($k['tekst'], 'numeru telefonu') && $k['typy'] === ['error'], $k['tekst']);
+
+$sredni = (object) array_merge((array) $parametry, ['default_parcel_size' => 'medium']);
+[, $dane] = $wyslij($sredni, 'large');
+wynik('gabaryt wybrany przy zamówieniu (C) ma pierwszeństwo', ($dane['parcels'] ?? null) === [['template' => 'large']]);
+[, $dane] = $wyslij($sredni, 'xlarge');
+wynik('gabaryt spoza A/B/C: domyślny z ustawień metody (B)', ($dane['parcels'] ?? null) === [['template' => 'medium']]);
+[, $dane] = $wyslij((object) array_merge((array) $parametry, ['default_parcel_size' => 'huge']), '');
+wynik('zły gabaryt i zły domyślny: A', ($dane['parcels'] ?? null) === [['template' => 'small']]);
+
+foreach (['pop' => 'pop', 'dispatch_order' => 'dispatch_order', 'teleport' => 'parcel_locker'] as $sposob => $oczekiwany) {
+    [, $dane] = $wyslij((object) array_merge((array) $parametry, ['sending_method' => $sposob]));
+    wynik('paczkomat, sposób nadania „' . $sposob . '” → ' . $oczekiwany, ($dane['custom_attributes']['sending_method'] ?? '') === $oczekiwany);
+}
+
+[$w, , $k] = $wyslij($parametry, 'small', '');
+wynik('paczkomat bez kodu punktu: InPost nie jest wołany, administrator czyta powód', $w->ileWywolan('POST') === 0 && str_contains($k['tekst'], 'brak kodu paczkomatu'), $k['tekst']);
+
+$bezAdresu                            = clone $zamowienie;
+$bezAdresu->order_shipping_address_id = 0;
+[$w, , $k] = $wyslij($parametry, 'small', null, $bezAdresu);
+wynik('zamówienie bez adresu dostawy: InPost nie jest wołany, administrator czyta powód', $w->ileWywolan('POST') === 0 && str_contains($k['tekst'], 'adresu dostawy'), $k['tekst']);
+wynik('po próbach z brakującymi danymi zamówienie nie jest zarezerwowane', $numerPrzesylki($idShipx) === null);
+
+$zmienAdres(['address_street' => 'Żółkiewskiego 7', 'address_street2' => 'klatka B', 'address_city' => 'Łódź']);
+$w = nowaWtyczka();
+$w->odpowiedziPost = [$odmowaWalidacji()];
+$w->utworzKuriera($zamowienie, $parametryKuriera, []);
+kolejka();
+$dane = $w->danePost[0] ?? [];
+$zmienAdres($adresPrzed);
+wynik('kurier: polskie znaki i druga linia adresu bez zmian', ($dane['receiver']['address'] ?? null) === ['city' => 'Łódź', 'post_code' => '00-001', 'country_code' => 'PL', 'line1' => 'Żółkiewskiego 7', 'line2' => 'klatka B'], json_encode($dane['receiver']['address'] ?? null, JSON_UNESCAPED_UNICODE));
+wynik('kurier: e-mail i telefon odbiorcy', ($dane['receiver']['email'] ?? '') === $email && ($dane['receiver']['phone'] ?? '') === '600100200');
+
+foreach (['address_city' => '', 'address_post_code' => 'ABC'] as $pole => $wartosc) {
+    $zmienAdres([$pole => $wartosc]);
+    $w = nowaWtyczka();
+    $w->utworzKuriera($zamowienie, $parametryKuriera, []);
+    $k = kolejka();
+    $zmienAdres($adresPrzed);
+    wynik('kurier, ' . $pole . ' = „' . $wartosc . '”: InPost nie jest wołany, błąd o adresie', $w->ileWywolan('POST') === 0 && $k['tekst'] === Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_NO_ADDRESS', 'Testowa 1') && $k['typy'] === ['error'], $k['tekst']);
+}
+
+$w = nowaWtyczka();
+$w->odpowiedziPost = [(object) ['id' => 778001, 'tracking_number' => 'TRK' . $znacznik, '_httpCode' => 201]];
+$w->utworz($zamowienie, $kod, $parametry);
+$k = kolejka();
+$numerNadania = static function (int $id) use ($pdo, $prefix) {
+    return $pdo->query("SELECT inpost_tracking_number FROM {$prefix}hikashop_order WHERE order_id = {$id}")->fetchColumn();
+};
+wynik('po utworzeniu: numer nadania z odpowiedzi zapisany', $numerNadania($idShipx) === 'TRK' . $znacznik);
+wynik('po utworzeniu: komunikat sukcesu i powrót do zamówienia', $k['typy'] === ['success'] && $w->przekierowania === [$idShipx], $k['tekst']);
+
+// --- 12. Etykieta -----------------------------------------------------------
+
+naglowek('12. Etykieta: format, brak przesyłki, PDF');
+
+$stanZamowienia = static fn (): array => $pdo->query("SELECT inpost_locker, inpost_shipment_id, inpost_tracking_number, order_status FROM {$prefix}hikashop_order WHERE order_id = {$idShipx}")->fetch(PDO::FETCH_ASSOC);
+$przedEtykieta  = $stanZamowienia();
+$zamowienie     = $orderClass->get($idShipx);
+
+foreach (['A6' => 'A6', 'normal' => 'normal', 'A5' => 'normal', '' => 'normal'] as $typ => $oczekiwany) {
+    $w = nowaWtyczka();
+    $w->odpowiedzSurowa = '{"error":"not_ready"}';
+    $w->etykieta($zamowienie, (object) array_merge((array) $parametry, ['label_type' => $typ]));
+    kolejka();
+    wynik('etykieta, ustawienie „' . $typ . '”: PDF w formacie ' . $oczekiwany, ($w->wywolaniaApi[0]['adres'] ?? '') === '/v1/shipments/778001/label?format=Pdf&type=' . $oczekiwany, $w->wywolaniaApi[0]['adres'] ?? '');
+}
+
+wynik('błąd etykiety nie zmienia danych zamówienia', $stanZamowienia() === $przedEtykieta);
+
+foreach (['bez przesyłki' => null, 'przy rezerwacji' => 'pending:' . time()] as $opis => $wartosc) {
+    $ustawNumer($idShipx, $wartosc);
+    $w = nowaWtyczka();
+    $w->etykieta($zamowienie, $parametry);
+    $k = kolejka();
+    wynik('etykieta ' . $opis . ': InPost nie jest wołany, komunikat', $w->wywolaniaApi === [] && str_contains($k['tekst'], 'Brak ID przesyłki'), $k['tekst']);
+}
+
+$ustawNumer($idShipx, '778001');
+
+// Wysłanie PDF kończy żądanie (exit), więc idzie w osobnym procesie.
+$proces = static fn (string ...$argumenty): string => (string) shell_exec(
+    escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' --proces ' . implode(' ', array_map('escapeshellarg', $argumenty)) . ' 2>&1'
+);
+$wyjscie = $proces('etykieta', (string) $idShipx);
+wynik('PDF etykiety idzie do przeglądarki bez dodatkowych znaków', $wyjscie === "%PDF-1.4\natrapa etykiety\n%%EOF", var_export(substr($wyjscie, 0, 120), true));
+
+// --- 13. Bezpieczeństwo -----------------------------------------------------
+
+naglowek('13. Bezpieczeństwo: token formularza, kontekst, znaczniki HTML, SQL, dane dostępowe');
+
+$ustawNumer($idShipx, null);
+$wyjscie = $proces('akcja', 'create_shipment', (string) $idShipx, '0');
+wynik('„Utwórz przesyłkę” bez tokenu formularza: przerwane, InPost nie jest wołany', !str_contains($wyjscie, 'AKCJA-WYKONANA') && str_contains($wyjscie, 'API:0') && $numerPrzesylki($idShipx) === null, trim($wyjscie));
+$wyjscie = $proces('akcja', 'create_shipment', (string) $idShipx, '1');
+wynik('kontrola: ta sama akcja z tokenem woła InPost', str_contains($wyjscie, 'AKCJA-WYKONANA') && str_contains($wyjscie, 'API:1'), trim($wyjscie));
+
+$ustawNumer($idShipx, '778001');
+$wyjscie = $proces('akcja', 'recreate_shipment', (string) $idShipx, '0');
+wynik('„Utwórz ponownie” bez tokenu: przesyłka nie jest anulowana ani odpięta', !str_contains($wyjscie, 'AKCJA-WYKONANA') && str_contains($wyjscie, 'API:0') && (string) $numerPrzesylki($idShipx) === '778001', trim($wyjscie));
+
+$we = $app->getInput();
+$we->set('inpost_action', 'release_pending');
+$we->post->set(Joomla\CMS\Session\Session::getFormToken(), '1');
+$ustawNumer($idShipx, 'pending:' . time());
+
+$we->set('order_id', $idShipx);
+$w = nowaWtyczka();
+$w->zaplecze          = false;
+$w->parametryDostawy  = $parametry;
+$html = $rysuj($w, $orderClass->get($idShipx), 'order_back_show');
+wynik('poza zapleczem: akcja się nie wykonuje i nie ma panelu ShipX', str_starts_with((string) $numerPrzesylki($idShipx), 'pending:') && $w->przekierowania === [] && !str_contains($html, 'inpost_shipx_admin') && !str_contains($html, 'inpost_action'));
+
+$we->set('order_id', $idShipx + 1000000);
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametry;
+$rysuj($w, $orderClass->get($idShipx), 'order_back_show');
+wynik('akcja z numerem innego zamówienia nie dotyka tego zamówienia', str_starts_with((string) $numerPrzesylki($idShipx), 'pending:') && $w->przekierowania === []);
+
+$we->set('order_id', $idShipx);
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametry;
+$rysuj($w, $orderClass->get($idShipx), 'order_back_show');
+kolejka();
+wynik('kontrola: z numerem tego zamówienia w zapleczu odblokowanie działa', $numerPrzesylki($idShipx) === null && $w->przekierowania === [$idShipx]);
+
+$we->set('inpost_action', '');
+$we->set('order_id', 0);
+
+$ustawPunkt = static function (?string $punkt) use ($pdo, $prefix, $idShipx): void {
+    $pdo->prepare("UPDATE {$prefix}hikashop_order SET inpost_locker = :p, inpost_tracking_number = NULL WHERE order_id = :id")->execute([':p' => $punkt, ':id' => $idShipx]);
+};
+
+$ustawPunkt('KRA010M - <script>alert(1)</script>"><img src=x onerror=alert(2)>');
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametry;
+$zXss  = $orderClass->get($idShipx);
+$panel = $rysuj($w, $zXss, 'order_back_show');
+$mail  = $rysuj($w, $zXss, 'email_notification_html');
+$ustawPunkt($paczkomat);
+wynik('punkt ze znacznikami HTML: panel i wiadomość pokazują go jako tekst', !str_contains($panel . $mail, '<script>alert') && !str_contains($panel . $mail, '<img src=x') && str_contains($panel, '&lt;script&gt;') && str_contains($mail, '&lt;script&gt;'));
+
+$ustawNumer($idShipx, '778001');
+$w = nowaWtyczka();
+$w->parametryDostawy = (object) array_merge((array) $parametry, ['shipx_token' => $tokenSekret]);
+$w->odpowiedzGet     = (object) ['status' => '<img src=x onerror=alert(3)>', 'tracking_number' => '<b>TRK</b>', '_httpCode' => 200];
+$zamowienie = $orderClass->get($idShipx);
+$panel = $rysuj($w, $zamowienie, 'order_back_show');
+$mail  = $rysuj($w, $zamowienie, 'email_notification_html');
+$ustawPunkt($paczkomat);
+wynik('status i numer nadania z odpowiedzi InPost pokazane jako tekst', !str_contains($panel, '<img src=x') && !str_contains($panel, '<b>TRK</b>') && str_contains($panel, '&lt;b&gt;TRK&lt;/b&gt;'));
+wynik('token ShipX nie pojawia się w panelu zamówienia ani w wiadomości', str_contains($panel, 'inpost_shipx_admin') && !str_contains($panel . $mail, $tokenSekret));
+
+// Apostrof i fragment SQL w nazwie punktu: zapis przez HikaShopa i przez własne zapytanie wtyczki.
+$zlosliwy = "KRA010M - O'Brien'); DROP TABLE {$prefix}inpost_nie_istnieje; --";
+$app->setUserState('hikashop.inpost_locker', $zlosliwy);
+[$idSql, $wierszSql] = $zapiszZamowienie($budujZamowienie());
+kolejka();
+wynik('punkt z apostrofem i SQL: zamówienie powstaje, wartość zapisana dosłownie', $idSql > 0 && $wierszSql['inpost_locker'] === $zlosliwy, var_export($wierszSql['inpost_locker'], true));
+
+if ($idSql > 0) {
+    $pdo->prepare("UPDATE {$prefix}hikashop_order SET inpost_locker = NULL, order_shipping_params = '' WHERE order_id = :id")->execute([':id' => $idSql]);
+    $app->setUserState('hikashop.inpost_locker', $zlosliwy);
+    $doPotwierdzenia = $orderClass->get($idSql);
+    $metody          = [(object) ['shipping_id' => $idMetody, 'shipping_params' => (object) ['delivery_type' => 'locker']]];
+    nowaWtyczka()->onAfterOrderConfirm($doPotwierdzenia, $metody, $idMetody);
+    $zapisany = $pdo->query("SELECT inpost_locker FROM {$prefix}hikashop_order WHERE order_id = {$idSql}")->fetchColumn();
+    wynik('zapis punktu przy potwierdzeniu: apostrof i SQL zapisane dosłownie', $zapisany === $zlosliwy, var_export($zapisany, true));
+}
+
+$app->setUserState('hikashop.inpost_locker', '');
+
+// --- 14. Atrapa ShipX ---------------------------------------------------------
+
+naglowek('14. Prawdziwe żądania HTTP do atrapy ShipX na 127.0.0.1 (nie do InPost)');
+
+$logSerwera = $katalogLogow . '/atrapa.txt';
+$atrapa     = proc_open(
+    [PHP_BINARY, '-S', (string) parse_url(INPOST_ATRAPA_URL, PHP_URL_HOST) . ':' . parse_url(INPOST_ATRAPA_URL, PHP_URL_PORT), __DIR__ . '/atrapa-shipx.php'],
+    [0 => ['pipe', 'r'], 1 => ['file', $logSerwera, 'a'], 2 => ['file', $logSerwera, 'a']],
+    $rury,
+    null,
+    array_merge(getenv(), ['INPOST_ATRAPA' => $katalogLogow])
+);
+register_shutdown_function(static function () use (&$atrapa): void {
+    if (is_resource($atrapa)) {
+        proc_terminate($atrapa);
+    }
+});
+
+$gotowa = false;
+
+for ($proba = 0; $proba < 50 && !$gotowa && is_resource($atrapa); $proba++) {
+    $polaczenie = @fsockopen('127.0.0.1', (int) parse_url(INPOST_ATRAPA_URL, PHP_URL_PORT), $nrBledu, $opisBledu, 0.2);
+
+    if ($polaczenie) {
+        fclose($polaczenie);
+        $gotowa = true;
+    } else {
+        usleep(100000);
+    }
+}
+
+if (!$gotowa) {
+    $pominiete++;
+    echo '  POMINIĘTE cała sekcja: atrapa ShipX nie wystartowała na ' . INPOST_ATRAPA_URL . PHP_EOL;
+} else {
+    $odpowiedz = static function (int $kodHttp, string $tresc) use ($katalogLogow): void {
+        file_put_contents($katalogLogow . '/odpowiedz.json', json_encode(['kod' => $kodHttp, 'tresc' => $tresc]));
+        @unlink($katalogLogow . '/zadanie.json');
+    };
+    $zadanie        = static fn (): array => json_decode((string) @file_get_contents($katalogLogow . '/zadanie.json'), true) ?: [];
+    $wSieci         = static function (): WtyczkaTestowa {
+        $w       = nowaWtyczka();
+        $w->siec = true;
+
+        return $w;
+    };
+    $tokenAtrapy    = 'TOKEN-ATRAPA-' . $znacznik;
+    $parametrySieci = (object) array_merge((array) $parametry, ['shipx_token' => $tokenAtrapy, 'shipx_organization_id' => '77']);
+
+    $odpowiedz(201, '{"id":5550001,"status":"created","tracking_number":"TRKATR1"}');
+    $daneApi = ['receiver' => ['first_name' => 'Zażółć', 'phone' => '600100200'], 'service' => 'inpost_locker_standard'];
+    $r       = $wSieci()->api('POST', '/v1/organizations/77/shipments', $daneApi, $parametrySieci);
+    $z       = $zadanie();
+    wynik('POST w trybie sandbox: adres sandboxu z ID organizacji', ($z['metoda'] ?? '') === 'POST' && ($z['adres'] ?? '') === '/sandbox/v1/organizations/77/shipments', json_encode($z['adres'] ?? null));
+    wynik('POST: token w nagłówku Authorization: Bearer', ($z['naglowki']['authorization'] ?? '') === 'Bearer ' . $tokenAtrapy);
+    wynik('POST: nagłówki Content-Type i Accept JSON', ($z['naglowki']['content-type'] ?? '') === 'application/json' && ($z['naglowki']['accept'] ?? '') === 'application/json');
+    wynik('POST: treść to JSON z danymi przesyłki, polskie znaki bez zmian', json_decode((string) ($z['tresc'] ?? ''), true) === $daneApi, (string) ($z['tresc'] ?? ''));
+    wynik('HTTP 201: odpowiedź odczytana razem z kodem HTTP', is_object($r) && ($r->id ?? null) === 5550001 && ($r->_httpCode ?? null) === 201);
+
+    $odpowiedz(200, '{"id":5550001,"status":"confirmed"}');
+    $r = $wSieci()->api('GET', '/v1/shipments/5550001', null, (object) array_merge((array) $parametrySieci, ['api_mode' => 'production']));
+    $z = $zadanie();
+    wynik('GET w trybie produkcji: adres produkcji, bez treści', ($z['metoda'] ?? '') === 'GET' && ($z['adres'] ?? '') === '/prod/v1/shipments/5550001' && ($z['tresc'] ?? null) === '');
+    wynik('HTTP 200: status przesyłki odczytany', is_object($r) && ($r->status ?? '') === 'confirmed' && ($r->_httpCode ?? 0) === 200);
+
+    $odpowiedz(200, '{}');
+    $wSieci()->api('GET', '/v1/shipments/1', null, (object) ['shipx_token' => $tokenAtrapy]);
+    wynik('brak trybu API w ustawieniach: produkcja', str_starts_with((string) ($zadanie()['adres'] ?? ''), '/prod/'));
+
+    $odpowiedz(200, '{"status":"cancelled"}');
+    $wSieci()->api('DELETE', '/v1/shipments/5550001', null, $parametrySieci);
+    $z = $zadanie();
+    wynik('anulowanie: metoda DELETE na adres przesyłki', ($z['metoda'] ?? '') === 'DELETE' && ($z['adres'] ?? '') === '/sandbox/v1/shipments/5550001');
+
+    $odpowiedz(200, "%PDF-1.4\nx");
+    $pdf = $wSieci()->api('GET', '/v1/shipments/5550001/label?format=Pdf&type=A6', null, $parametrySieci, true);
+    $z   = $zadanie();
+    wynik('etykieta: Accept: application/pdf i format w adresie', ($z['naglowki']['accept'] ?? '') === 'application/pdf' && ($z['adres'] ?? '') === '/sandbox/v1/shipments/5550001/label?format=Pdf&type=A6');
+    wynik('etykieta: PDF zwrócony bajt w bajt', $pdf === "%PDF-1.4\nx");
+
+    foreach ([400 => 'validation_failed', 401 => 'unauthorized', 403 => 'forbidden', 404 => 'resource_not_found', 429 => 'too_many_requests', 500 => 'internal_server_error'] as $kodHttp => $blad) {
+        $odpowiedz($kodHttp, (string) json_encode(['status' => $kodHttp, 'error' => $blad]));
+        $w = $wSieci();
+        $r = $w->api('POST', '/v1/organizations/77/shipments', ['x' => 1], $parametrySieci);
+        wynik(
+            'HTTP ' . $kodHttp . ': błąd odczytany, ' . ($kodHttp < 500 ? 'to odmowa' : 'to nie odmowa (przesyłka mogła powstać)'),
+            is_object($r) && ($r->_httpCode ?? 0) === $kodHttp && ($r->error ?? '') === $blad && $w->odmowa($r) === ($kodHttp < 500)
+        );
+    }
+
+    foreach (['502 ze stroną HTML' => [502, '<html>Bad Gateway</html>'], '200 pusta' => [200, ''], '200 z tablicą zamiast obiektu' => [200, '[1,2]'], '200 z uciętym JSON' => [200, '{"id":55']] as $opis => [$kodHttp, $tresc]) {
+        $odpowiedz($kodHttp, $tresc);
+        $w = $wSieci();
+        $r = $w->api('POST', '/v1/organizations/77/shipments', ['x' => 1], $parametrySieci);
+        wynik('odpowiedź ' . $opis . ': surowa treść z kodem HTTP, nie odmowa', is_object($r) && ($r->_httpCode ?? 0) === $kodHttp && ($r->_raw ?? null) === $tresc && !isset($r->id) && $w->odmowa($r) === false);
+    }
+
+    // Tworzenie przesyłki od przycisku do bazy, z prawdziwym żądaniem HTTP i włączonym dziennikiem.
+    $ustawNumer($idShipx, null);
+    $pdo->exec("UPDATE {$prefix}hikashop_order SET inpost_tracking_number = NULL WHERE order_id = {$idShipx}");
+    $zamowienie      = $orderClass->get($idShipx);
+    $dziennikSieci   = $katalogLogow . '/siec_debug.php';
+    $parametryDebug  = (object) array_merge((array) $parametrySieci, ['debug' => 1]);
+    $utworzWSieci    = static function (int $kodHttp, string $tresc) use ($odpowiedz, $wSieci, $zamowienie, $kod, $parametryDebug, $dziennikSieci): array {
+        $odpowiedz($kodHttp, $tresc);
+        $w                = $wSieci();
+        $w->plikDziennika = $dziennikSieci;
+        $w->utworz($zamowienie, $kod, $parametryDebug);
+
+        return [$w, kolejka()];
+    };
+
+    [, $k] = $utworzWSieci(500, '{"error":"internal_server_error"}');
+    wynik('tworzenie, HTTP 500: rezerwacja zostaje, błąd o nieznanym wyniku', str_starts_with((string) $numerPrzesylki($idShipx), 'pending:') && $k['typy'] === ['error'] && str_contains($k['tekst'], '#' . $idShipx), $k['tekst']);
+    $ustawNumer($idShipx, null);
+
+    [, $k] = $utworzWSieci(200, '');
+    wynik('tworzenie, HTTP 200 bez treści: rezerwacja zostaje', str_starts_with((string) $numerPrzesylki($idShipx), 'pending:'), $k['tekst']);
+    $ustawNumer($idShipx, null);
+
+    foreach ([401 => ['unauthorized', 'Token API jest nieprawidłowy'], 403 => ['forbidden', 'Organization ID'], 429 => ['too_many_requests', 'too_many_requests']] as $kodHttp => [$blad, $fragment]) {
+        [, $k] = $utworzWSieci($kodHttp, (string) json_encode(['status' => $kodHttp, 'error' => $blad]));
+        wynik('tworzenie, HTTP ' . $kodHttp . ': rezerwacja zwolniona, czytelny błąd', $numerPrzesylki($idShipx) === null && $k['typy'] === ['error'] && str_contains($k['tekst'], $fragment), $k['tekst']);
+    }
+
+    // Odpowiedź z danymi odbiorcy, jak prawdziwa z ShipX: nie mogą trafić do dziennika.
+    [$w, $k] = $utworzWSieci(201, (string) json_encode(['id' => 5550002, 'status' => 'created', 'tracking_number' => 'TRKATR2', 'receiver' => ['first_name' => 'Jan', 'last_name' => 'Testowy', 'email' => $email, 'phone' => '600100200', 'address' => ['line1' => 'Testowa 1']]]));
+    wynik('tworzenie, HTTP 201: numer przesyłki i numer nadania w zamówieniu', (string) $numerPrzesylki($idShipx) === '5550002' && $numerNadania($idShipx) === 'TRKATR2' && $w->przekierowania === [$idShipx]);
+
+    $odpowiedz(201, '{"id":5550003}');
+    $w = $wSieci();
+    $w->utworz($zamowienie, $kod, $parametrySieci);
+    kolejka();
+    wynik('drugie kliknięcie: żadne żądanie nie wychodzi, przesyłka bez zmian', $zadanie() === [] && (string) $numerPrzesylki($idShipx) === '5550002');
+
+    $dziennik = (string) @file_get_contents($dziennikSieci);
+    wynik('dziennik: wywołania API z kodami HTTP i odmowy', str_contains($dziennik, 'ShipX API Call') && str_contains($dziennik, '"http_code": 401') && str_contains($dziennik, 'Shipment creation failed'));
+    wynik('dziennik: bez tokenu API i nagłówka Authorization', $dziennik !== '' && !str_contains($dziennik, $tokenAtrapy) && stripos($dziennik, 'Bearer') === false);
+    $daneOsobowe = array_filter(['Testowy', '600100200', 'Testowa 1', $email], static fn ($d) => str_contains($dziennik, $d));
+    wynik('dziennik: bez danych odbiorcy (nazwisko, telefon, adres, e-mail) w żądaniu i odpowiedzi', $dziennik !== '' && $daneOsobowe === [], implode(', ', $daneOsobowe));
+    wynik('dziennik: numer zamówienia, numer przesyłki i numer nadania zostają', str_contains($dziennik, '"order_id": ' . $idShipx) && str_contains($dziennik, '"id": 5550002') && str_contains($dziennik, 'TRKATR2'));
+
+    // Brak połączenia: serwer zatrzymany, port zamknięty.
+    proc_terminate($atrapa);
+    proc_close($atrapa);
+    $atrapa = null;
+
+    wynik('brak połączenia z ShipX: null, bez wyjątku', $wSieci()->api('GET', '/v1/shipments/1', null, $parametrySieci) === null);
+
+    $ustawNumer($idShipx, null);
+    $w = $wSieci();
+    $w->utworz($zamowienie, $kod, $parametrySieci);
+    $k = kolejka();
+    wynik('brak połączenia przy tworzeniu: rezerwacja zostaje, błąd o nieznanym wyniku', str_starts_with((string) $numerPrzesylki($idShipx), 'pending:') && str_contains($k['tekst'], '#' . $idShipx), $k['tekst']);
+    $ustawNumer($idShipx, null);
+}
+
+// --- 15. Dane InPost po zmianie statusu ----------------------------------------
+
+naglowek('15. Dane InPost w zamówieniu po zmianie statusu przez HikaShopa');
+
+$daneInpost = static fn (int $id): array => $pdo->query("SELECT order_status, inpost_locker, inpost_shipment_id, inpost_tracking_number, order_shipping_params FROM {$prefix}hikashop_order WHERE order_id = {$id}")->fetch(PDO::FETCH_ASSOC);
+// Tak zmienia status zaplecze HikaShopa: obiekt z samym numerem i statusem; bez powiadomienia klienta.
+$zmienStatus = static function (int $id, string $status) use ($orderClass): int {
+    $z          = new stdClass();
+    $z->order_id     = $id;
+    $z->order_status = $status;
+    $z->history      = (object) ['history_notified' => 0];
+
+    return (int) $orderClass->save($z);
+};
+
+$pdo->prepare("UPDATE {$prefix}hikashop_order SET inpost_locker = :p, inpost_shipment_id = '779001', inpost_tracking_number = 'TRKSTATUS' WHERE order_id = :id")->execute([':p' => $paczkomat, ':id' => $idShipx]);
+
+foreach ([$idShipx => ['shipped', 'confirmed'], $idNowego => ['confirmed', 'cancelled']] as $id => $statusy) {
+    $przed = $daneInpost($id);
+
+    foreach ($statusy as $status) {
+        $zapisano = $zmienStatus($id, $status);
+        $po       = $daneInpost($id);
+        unset($po['order_status']);
+        $oczekiwane = $przed;
+        unset($oczekiwane['order_status']);
+        wynik(
+            'zamówienie ' . ($id === $idShipx ? 'z przesyłką' : 'z kasy') . ', status „' . $status . '”: punkt, przesyłka, numer nadania i parametry dostawy bez zmian',
+            $zapisano === $id && $daneInpost($id)['order_status'] === $status && $po === $oczekiwane,
+            json_encode(array_diff_assoc((array) $po, (array) $oczekiwane), JSON_UNESCAPED_UNICODE)
+        );
+    }
+}
+
+wynik('kontrola: zamówienie z kasy ma punkt w parametrach dostawy', str_contains((string) $daneInpost($idNowego)['order_shipping_params'], $kod));
+kolejka();
+
 // --- podsumowanie ---------------------------------------------------------
 
-echo PHP_EOL . 'Zdane: ' . $zdane . ', błędy: ' . $bledy . PHP_EOL;
+echo PHP_EOL . 'Zdane: ' . $zdane . ', błędy: ' . $bledy . ', pominięte: ' . $pominiete . PHP_EOL;
 
 exit($bledy === 0 ? 0 : 1);
