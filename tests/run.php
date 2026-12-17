@@ -159,6 +159,11 @@ final class WtyczkaTestowa extends InpostHika
         return null;
     }
 
+    public function pole(): void
+    {
+        $this->ensureOrderFieldExists();
+    }
+
     public function ileWywolan(string $metoda): int
     {
         return count(array_filter($this->wywolaniaApi, static fn (array $w): bool => $w['metoda'] === $metoda));
@@ -231,8 +236,15 @@ function nowaWtyczka(): WtyczkaTestowa
 // tokenie formularza, wysłanie PDF etykiety). Wywołuje go sekcja 12 i 13, bez przygotowania danych.
 //   php tests/run.php --proces akcja <akcja> <id zamówienia> <0|1 token>
 //   php tests/run.php --proces etykieta <id zamówienia>
+//   php tests/run.php --proces pole   (ensureOrderFieldExists działa raz na proces)
 if (($argv[1] ?? '') === '--proces') {
     $w = nowaWtyczka();
+
+    if (($argv[2] ?? '') === 'pole') {
+        $w->pole();
+        echo 'POLE';
+        exit(0);
+    }
     $w->parametryDostawy = (object) ['enable_shipx' => 1, 'require_confirmed' => 0, 'shipx_token' => 't', 'shipx_organization_id' => '1', 'api_mode' => 'sandbox'];
 
     if (($argv[2] ?? '') === 'etykieta') {
@@ -268,6 +280,14 @@ if (($argv[1] ?? '') === '--proces') {
 $pdo    = polaczenieZBaza();
 $prefix = przedrostekTabel();
 $app    = Factory::getApplication();
+
+// Wtyczka zmienia dawną nazwę pola zamówienia w języku procesu (CLI), więc po testach wraca nazwa sprzed nich.
+$nazwaPolaNaStarcie = $pdo->query("SELECT field_realname FROM {$prefix}hikashop_field WHERE field_namekey = 'inpost_locker'")->fetchColumn();
+register_shutdown_function(static function () use ($pdo, $prefix, $nazwaPolaNaStarcie): void {
+    if ($nazwaPolaNaStarcie !== false) {
+        $pdo->prepare("UPDATE {$prefix}hikashop_field SET field_realname = :n WHERE field_namekey = 'inpost_locker'")->execute([':n' => $nazwaPolaNaStarcie]);
+    }
+});
 
 $idMetody = (int) $pdo->query(
     "SELECT shipping_id FROM {$prefix}hikashop_shipping WHERE shipping_type = 'inpost_hika'
@@ -1348,9 +1368,10 @@ $kurierskie->order_shipping_id = $idKuriera;
 $app->getMessageQueue(true);
 
 wynik('kasa, kurier: zamówienie bez punktu odbioru powstaje', $idKurierskiego > 0);
+$kurierWKolumnie = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_COURIER');
 wynik(
-    'kasa, kurier: zamówienie nie dostaje paczkomatu z sesji',
-    empty($wierszKurierski['inpost_locker']) && !str_contains((string) $wierszKurierski['order_shipping_params'], $kod),
+    'kasa, kurier: zamówienie bez paczkomatu z sesji, w kolumnie „Dostawa InPost” typ dostawy',
+    ($wierszKurierski['inpost_locker'] ?? null) === $kurierWKolumnie && !str_contains((string) $wierszKurierski['order_shipping_params'], $kod),
     json_encode($wierszKurierski, JSON_UNESCAPED_UNICODE)
 );
 
@@ -1373,13 +1394,21 @@ if ($idKurierskiego > 0) {
     $metody          = $metodyKoszyka('courier_standard');
     nowaWtyczka()->onAfterOrderConfirm($doPotwierdzenia, $metody, $idKuriera);
 
-    wynik('potwierdzenie, kurier: paczkomat z sesji nie trafia do zamówienia', empty($lockerZamowienia($idKurierskiego)));
+    wynik('potwierdzenie, kurier: paczkomat z sesji nie trafia do zamówienia', $lockerZamowienia($idKurierskiego) === $kurierWKolumnie);
 
     $doPotwierdzenia = $orderClass->get($idKurierskiego);
     $metody          = $metodyKoszyka('locker');
     nowaWtyczka()->onAfterOrderConfirm($doPotwierdzenia, $metody, $idKuriera);
 
     wynik('potwierdzenie, paczkomat: ten sam przebieg zapisuje punkt (kontrola testu)', $lockerZamowienia($idKurierskiego) === $paczkomat);
+
+    // Zamówienie kurierskie sprzed 4.3.1 (pusta kolumna): panel uzupełnia, wiadomość nie.
+    $wyczysc = static fn () => $pdo->prepare("UPDATE {$prefix}hikashop_order SET inpost_locker = NULL WHERE order_id = :id")->execute([':id' => $idKurierskiego]);
+    $wyczysc();
+    $rysuj(nowaWtyczka(), $orderClass->get($idKurierskiego), 'email_notification_html');
+    wynik('kurier, stara pusta kolumna: wiadomość jej nie uzupełnia (kontrola testu)', $lockerZamowienia($idKurierskiego) === null);
+    $rysuj(nowaWtyczka(), $orderClass->get($idKurierskiego), 'order_back_show');
+    wynik('kurier, stara pusta kolumna: otwarcie w panelu wpisuje typ dostawy', $lockerZamowienia($idKurierskiego) === $kurierWKolumnie);
 }
 
 $app->setUserState('hikashop.inpost_locker', '');
@@ -1635,6 +1664,15 @@ $proces = static fn (string ...$argumenty): string => (string) shell_exec(
 );
 $wyjscie = $proces('etykieta', (string) $idShipx);
 wynik('PDF etykiety idzie do przeglądarki bez dodatkowych znaków', $wyjscie === "%PDF-1.4\natrapa etykiety\n%%EOF", var_export(substr($wyjscie, 0, 120), true));
+
+// Nazwa pola zamówienia: dawna domyślna („Paczkomat InPost”) zmienia się na „Dostawa InPost”, nazwa administratora zostaje.
+$nazwaPola  = static fn () => $pdo->query("SELECT field_realname FROM {$prefix}hikashop_field WHERE field_namekey = 'inpost_locker'")->fetchColumn();
+$ustawNazwe = static fn (string $nazwa) => $pdo->prepare("UPDATE {$prefix}hikashop_field SET field_realname = :n WHERE field_namekey = 'inpost_locker'")->execute([':n' => $nazwa]);
+foreach (['Paczkomat InPost' => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_LABEL'), 'InPost Parcel Locker' => Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_LABEL'), 'Punkt odbioru' => 'Punkt odbioru'] as $stara => $oczekiwana) {
+    $ustawNazwe($stara);
+    $wyjscie = $proces('pole');
+    wynik('pole zamówienia o nazwie „' . $stara . '”: po aktualizacji „' . $oczekiwana . '”', $wyjscie === 'POLE' && $nazwaPola() === $oczekiwana, $wyjscie . ' / ' . var_export($nazwaPola(), true));
+}
 
 // --- 13. Bezpieczeństwo -----------------------------------------------------
 

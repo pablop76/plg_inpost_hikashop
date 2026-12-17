@@ -202,6 +202,10 @@ paczkomatu. Renderuje ją zdarzenie `onAfterOrderProductsListingDisplay`, więc 
 ### 2. Pole zamówienia `inpost_locker` (sekcja „Dodatkowe informacje")
 
 Wtyczka automatycznie zakłada pole własne zamówienia `inpost_locker` w tabeli `#__hikashop_field`.
+Pole nazywa się „Dostawa InPost”: przy paczkomacie zawiera wybrany punkt, przy kurierze napis
+„Kurier pod adres dostawy”. Do 4.3.0 nazywało się „Paczkomat InPost”, a przy kurierze było puste;
+od 4.3.1 wtyczka sama zmienia dawną domyślną nazwę (nazwy wpisanej ręcznie nie rusza), a starsze
+zamówienia kurierskie uzupełnia przy otwarciu w panelu.
 O tym, gdzie HikaShop je pokazuje, decydują dwa przełączniki w edytorze pola
 (**Komponenty → HikaShop → Wyświetlanie → Pola**):
 

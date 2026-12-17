@@ -1,7 +1,7 @@
 <?php
 /**
  * @package     HikaShop InPost Paczkomaty Shipping Plugin
- * @version     4.3.0
+ * @version     4.3.1
  * @copyright   (C) 2026
  * @license     GNU/GPLv3 http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -255,7 +255,17 @@ class InpostHika extends \hikashopShippingPlugin
 		// Pobierz paczkomat z bazy (bo może nie być w obiekcie $order)
 		$locker = '';
 		if ($isCourier) {
-			// Kurier pod adres: punktu nie ma, adres dostawy pokazuje sam HikaShop.
+			// Kurier pod adres: punktu nie ma, adres dostawy pokazuje sam HikaShop. Zamówienia
+			// kurierskie sprzed 4.3.1 mają pustą kolumnę „Dostawa InPost”: uzupełniamy ją przy otwarciu.
+			if ($isAdmin && empty($order->inpost_locker)) {
+				$db = Factory::getContainer()->get(DatabaseInterface::class);
+				$db->setQuery($db->getQuery(true)
+					->update($db->quoteName('#__hikashop_order'))
+					->set($db->quoteName($this->orderFieldName) . ' = ' . $db->quote(Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_COURIER')))
+					->where($db->quoteName('order_id') . ' = ' . (int)$order->order_id)
+					->where('(' . $db->quoteName($this->orderFieldName) . ' IS NULL OR ' . $db->quoteName($this->orderFieldName) . " = '')"));
+				$db->execute();
+			}
 		} elseif (!empty($order->inpost_locker)) {
 			$locker = $order->inpost_locker;
 		} else {
@@ -299,7 +309,7 @@ class InpostHika extends \hikashopShippingPlugin
 			// informacji administrator nie widział ani punktu, ani panelu ShipX, ani powodu.
 			if ($showShipx) {
 				echo '<div id="inpost_locker_missing" style="background:#fff3cd; border:2px solid #ffc107; padding:15px; margin:15px 0; border-radius:8px; font-size:14px; color:#856404;">';
-				echo '⚠️ ' . htmlspecialchars(Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_NO_LOCKER_ADMIN', Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_FIELD_LABEL')));
+				echo '⚠️ ' . htmlspecialchars(Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_NO_LOCKER_ADMIN', Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_LABEL')));
 				echo '</div>';
 			}
 			return;
@@ -2050,7 +2060,11 @@ class InpostHika extends \hikashopShippingPlugin
 		if (!$method || $method->shipping_type !== $this->name) return;
 
 		// Kurier pod adres: punkt nie jest potrzebny, adres dostawy sprawdza sam HikaShop.
-		if ($this->isCourierDelivery(@unserialize((string)$method->shipping_params))) return;
+		// Kolumna „Dostawa InPost” dostaje typ dostawy, żeby na liście zamówień nie była pusta.
+		if ($this->isCourierDelivery(@unserialize((string)$method->shipping_params))) {
+			$this->setOrderFieldValue($order, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_COURIER'));
+			return;
+		}
 
 		$app = Factory::getApplication();
 
@@ -2094,6 +2108,22 @@ class InpostHika extends \hikashopShippingPlugin
 	 */
 	protected function attachLockerToNewOrder($order, $locker)
 	{
+		$this->setOrderFieldValue($order, $locker);
+
+		if (empty($order->order_shipping_params)) {
+			$order->order_shipping_params = new \stdClass();
+		}
+
+		if (is_object($order->order_shipping_params)) {
+			$order->order_shipping_params->inpost_locker = $locker;
+		}
+	}
+
+	/**
+	 * Wartość pola zamówienia „Dostawa InPost” (kolumna inpost_locker) w nowym zamówieniu.
+	 */
+	protected function setOrderFieldValue($order, $value)
+	{
 		// Właściwość trafi do INSERT-a, więc ustawiamy ją tylko wtedy, gdy kolumna
 		// naprawdę istnieje. Inaczej zapis zamówienia skończyłby się błędem SQL.
 		try {
@@ -2103,18 +2133,10 @@ class InpostHika extends \hikashopShippingPlugin
 			$columns = $db->getTableColumns('#__hikashop_order');
 
 			if (isset($columns[$this->orderFieldName])) {
-				$order->{$this->orderFieldName} = $locker;
+				$order->{$this->orderFieldName} = $value;
 			}
 		} catch (\Throwable $e) {
 			// Bez kolumny zostaje ramka wtyczki czytająca order_shipping_params.
-		}
-
-		if (empty($order->order_shipping_params)) {
-			$order->order_shipping_params = new \stdClass();
-		}
-
-		if (is_object($order->order_shipping_params)) {
-			$order->order_shipping_params->inpost_locker = $locker;
 		}
 	}
 
@@ -2576,7 +2598,7 @@ class InpostHika extends \hikashopShippingPlugin
 			// `field_value` i `field_default` są NOT NULL bez wartości domyślnej → muszą być ustawione.
 			$field = new \stdClass();
 			$field->field_table = 'order';
-			$field->field_realname = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_FIELD_LABEL');
+			$field->field_realname = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_LABEL');
 			$field->field_namekey = $this->orderFieldName;
 			$field->field_type = 'text';
 			$field->field_value = '';
@@ -2625,8 +2647,10 @@ class InpostHika extends \hikashopShippingPlugin
 			$update->field_id = $existingField->field_id;
 			$needsUpdate = false;
 
-			if (trim((string) $existingField->field_realname) === '') {
-				$update->field_realname = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_FIELD_LABEL');
+			// Do 4.3.0 pole nazywało się „Paczkomat InPost”, co przy kurierze myli. Zmieniamy tylko
+			// pustą nazwę albo dawną domyślną; nazwy wpisanej przez administratora nie ruszamy.
+			if (in_array(trim((string) $existingField->field_realname), array('', 'Paczkomat InPost', 'InPost Parcel Locker'), true)) {
+				$update->field_realname = Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_ORDER_FIELD_LABEL');
 				$needsUpdate = true;
 			}
 			if (trim((string) $existingField->field_display, '; ') === '') {
