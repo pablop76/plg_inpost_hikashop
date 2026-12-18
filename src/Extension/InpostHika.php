@@ -1,7 +1,7 @@
 <?php
 /**
  * @package     HikaShop InPost Paczkomaty Shipping Plugin
- * @version     4.3.3
+ * @version     4.3.4
  * @copyright   (C) 2026
  * @license     GNU/GPLv3 http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -514,6 +514,11 @@ class InpostHika extends \hikashopShippingPlugin
 					}
 					echo '</select></label>';
 					foreach (self::COURIER_PARCEL_FIELDS as $field => $step) {
+						// Po odmowie InPost panel rysuje się w tym samym żądaniu: zostaje to, co wpisał administrator.
+						$posted = $app->input->getFloat('parcel_' . $field, 0);
+						if ($posted > 0) {
+							$courierDefaults[$field] = $posted;
+						}
 						// Pole liczbowe przeglądarki odrzuca przecinek („3,5” wpisane w ustawieniach).
 						$value = str_replace(',', '.', (string)$courierDefaults[$field]);
 						echo '<label style="display:inline-block; margin-right:8px; color:#333;">'
@@ -1357,6 +1362,11 @@ class InpostHika extends \hikashopShippingPlugin
 			return 'Błąd: wybrana usługa InPost nie jest dostępna na tym koncie (np. kurier z alkoholem wymaga osobnej umowy). Zmień typ dostawy metody albo włącz usługę u opiekuna InPost.';
 		}
 		
+		if (strpos($details, 'parcel_is_too_large_or_too_heavy') !== false) {
+			return 'Błąd: InPost odrzucił paczkę jako za dużą albo za ciężką. Kurier standard przyjmuje paczkę do 50 kg, '
+				. 'a w trybie sandbox przesyłka idzie jako C2C i tam limit to 25 kg.';
+		}
+
 		if ($error === 'validation_failed') {
 			return 'Błąd walidacji danych: ' . $details;
 		}

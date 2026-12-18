@@ -1253,6 +1253,21 @@ foreach ([['30', null, ''], ['35.5', 'OVERSIZE', '35,5'], ['50', 'OVERSIZE', '50
     wynik('kurier, waga ' . $waga . ' kg: ' . ($klucz ?? 'bez ostrzeżenia'), $ok);
 }
 
+// Po odmowie InPost panel rysuje się w tym samym żądaniu: zostaje waga wpisana przez administratora.
+$zCiezka = clone $zamowienie;
+$zCiezka->order_weight = '54';
+$zCiezka->order_weight_unit = 'kg';
+$w = nowaWtyczka();
+$w->parametryDostawy = $parametryKuriera;
+$app->getInput()->set('parcel_weight', '50');
+$htmlWagi = $rysuj($w, $zCiezka, 'order_back_show');
+$app->getInput()->set('parcel_weight', null);
+wynik(
+    'kurier, po odmowie: formularz pokazuje wpisane 50 kg, nie 54 kg z zamówienia',
+    str_contains($htmlWagi, 'name="parcel_weight" value="50"')
+        && str_contains($htmlWagi, Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_WEIGHT_OVERSIZE', '50'))
+);
+
 $w = nowaWtyczka();
 $w->odpowiedziPost = [$odmowaWalidacji()];
 $w->utworzKuriera($zWaga, $parametryKuriera, ['weight' => 18.0]);
@@ -1312,6 +1327,13 @@ $w->odpowiedziPost = [(object) ['status' => 400, 'error' => 'validation_failed',
 $w->utworzKuriera($zamowienie, $parametryAlkohol, []);
 $komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
 wynik('usługa niedostępna na koncie: zrozumiały komunikat', str_contains($komunikaty, 'nie jest dostępna na tym koncie'), $komunikaty);
+
+// Odpowiedź ShipX z 18.12.2026 (paczka 54 kg, w sandboxie wysłana jako C2C).
+$w = nowaWtyczka();
+$w->odpowiedziPost = [(object) ['status' => 400, 'error' => 'validation_failed', 'details' => (object) ['parcels' => [(object) ['#1' => (object) ['dimensions' => ['parcel_is_too_large_or_too_heavy']]]]], '_httpCode' => 400]];
+$w->utworzKuriera($zamowienie, $parametryKuriera, ['weight' => 54.0]);
+$komunikaty = implode(' | ', array_map(static fn ($k) => (string) $k['message'], $app->getMessageQueue(true)));
+wynik('paczka za duża albo za ciężka: komunikat z limitem 50 kg i 25 kg w sandboxie', str_contains($komunikaty, 'za dużą albo za ciężką') && str_contains($komunikaty, '25 kg'), $komunikaty);
 wynik('po odmowie usługi rezerwacja jest zwolniona', $numerPrzesylki($idShipx) === null);
 
 $w = nowaWtyczka();
