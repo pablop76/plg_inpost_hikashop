@@ -1,7 +1,7 @@
 <?php
 /**
  * @package     HikaShop InPost Paczkomaty Shipping Plugin
- * @version     4.3.2
+ * @version     4.3.3
  * @copyright   (C) 2026
  * @license     GNU/GPLv3 http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -89,6 +89,11 @@ class InpostHika extends \hikashopShippingPlugin
 
 	// Każdy gabaryt przyjmuje do 25 kg (ShipX); tyle idzie jako waga kuriera, gdy metoda nie ma własnej.
 	const PARCEL_SIZE_MAX_WEIGHT = 25;
+
+	// Kurier standard przyjmuje paczkę do 50 kg (ShipX), a powyżej 30 kg InPost dolicza opłatę
+	// za przesyłkę ponadgabarytową (cennik kurierski od 01.03.2026). Formularz tylko ostrzega.
+	const COURIER_OVERSIZE_WEIGHT = 30;
+	const COURIER_MAX_WEIGHT = 50;
 
 	public $multiple = true;
 	public $name = 'inpost_hika';
@@ -518,6 +523,14 @@ class InpostHika extends \hikashopShippingPlugin
 					}
 					// Produkty zwykle nie mają wymiarów, więc wtyczka nie sprawdzi, czy zawartość się mieści.
 					echo '<small style="color:#856404; display:block; margin:5px 0;">' . Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_CHECK_PARCEL') . '</small>';
+					$weight = (float)$courierDefaults['weight'];
+					if ($weight > self::COURIER_OVERSIZE_WEIGHT) {
+						$overMax = $weight > self::COURIER_MAX_WEIGHT;
+						echo '<div class="inpost_courier_weight_warning" style="color:' . ($overMax ? '#b71c1c' : '#856404') . '; font-weight:bold; margin:5px 0;">'
+							. Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_WEIGHT_' . ($overMax ? 'OVER_MAX' : 'OVERSIZE'),
+								rtrim(rtrim(number_format($weight, 2, ',', ''), '0'), ','))
+							. '</div>';
+					}
 				} else {
 					if ($isSandbox) {
 						// W trybie sandbox pole jest edytowalne: domyślnie realny kod wybrany na mapie

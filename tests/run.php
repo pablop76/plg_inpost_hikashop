@@ -1236,6 +1236,23 @@ wynik(
     'kurier, formularz: etykieta wagi bez dopisku z ustawień metody',
     str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_WEIGHT') . ': <input') && !str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_DEFAULT_WEIGHT'))
 );
+wynik('kurier, waga 15,6 kg: bez ostrzeżenia o wadze', !str_contains($html, 'inpost_courier_weight_warning'));
+
+// Ostrzeżenie o wadze: powyżej 30 kg możliwa dopłata, powyżej 50 kg InPost paczki nie przyjmie.
+foreach ([['30', null, ''], ['35.5', 'OVERSIZE', '35,5'], ['50', 'OVERSIZE', '50'], ['50.01', 'OVER_MAX', '50,01'], ['120', 'OVER_MAX', '120']] as [$waga, $klucz, $tekst]) {
+    $zCiezka = clone $zamowienie;
+    $zCiezka->order_weight = $waga;
+    $zCiezka->order_weight_unit = 'kg';
+    $w = nowaWtyczka();
+    $w->parametryDostawy = $parametryKuriera;
+    $htmlWagi = $rysuj($w, $zCiezka, 'order_back_show');
+    $ok = $klucz === null
+        ? !str_contains($htmlWagi, 'inpost_courier_weight_warning')
+        : str_contains($htmlWagi, Text::sprintf('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_WEIGHT_' . $klucz, $tekst))
+            && substr_count($htmlWagi, 'inpost_courier_weight_warning') === 1;
+    wynik('kurier, waga ' . $waga . ' kg: ' . ($klucz ?? 'bez ostrzeżenia'), $ok);
+}
+
 $w = nowaWtyczka();
 $w->odpowiedziPost = [$odmowaWalidacji()];
 $w->utworzKuriera($zWaga, $parametryKuriera, ['weight' => 18.0]);
