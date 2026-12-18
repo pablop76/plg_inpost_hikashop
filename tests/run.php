@@ -1338,6 +1338,9 @@ $w->parametryDostawy = $parametryKuriera;
 $html = $rysuj($w, $zamowienie, 'order_back_show');
 
 wynik('kurier, panel: formularz z wymiarami zamiast rozmiaru A/B/C', str_contains($html, 'create_shipment') && str_contains($html, 'name="parcel_weight" value="3.5"') && str_contains($html, 'name="parcel_height" value="190"') && !str_contains($html, 'parcel_size'));
+$gabaryt = static fn (string $rozmiar): string => '<option value="' . htmlspecialchars(json_encode(WtyczkaTestowa::PARCEL_SIZE_DIMENSIONS[$rozmiar]), ENT_QUOTES, 'UTF-8') . '"';
+wynik('kurier, panel: lista gabarytów, zaznaczony rozmiar z ustawień metody', str_contains($html, $gabaryt('medium') . ' selected>') && str_contains($html, $gabaryt('small') . '>') && str_contains($html, $gabaryt('large') . '>'));
+wynik('kurier, panel: lista gabarytów niczego nie wysyła (bez name)', (bool) preg_match('/<select onchange="[^"]*parcel_/', $html) && !preg_match('/<select[^>]*name=/', $html));
 wynik('kurier, panel: bez ramki i bez ostrzeżenia o paczkomacie', !str_contains($html, 'inpost_locker_info') && !str_contains($html, 'inpost_locker_missing'));
 wynik('kurier, panel: podpowiedź, żeby sprawdzić wymiary i wagę gotowej paczki', str_contains($html, Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_COURIER_CHECK_PARCEL')));
 wynik('kurier, panel: znaczniki div są zrównoważone', $zrownowazony($html));

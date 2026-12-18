@@ -133,6 +133,7 @@ Przy kurierze wtyczka:
 - nie pokazuje mapy w kasie i nie wymaga punktu (adres dostawy sprawdza HikaShop)
 - wysyła do InPost adres dostawy zamówienia: ulica z numerem w `line1`, przy usłudze alkoholowej osobno ulica i numer domu (numer brany z końca pola „ulica”, np. „3 Maja 15 m. 2” → „3 Maja” + „15 m. 2”; gdy go tam nie ma, z drugiej linii adresu, a gdy nie ma i tam, przesyłka nie powstaje i panel prosi o poprawienie adresu)
 - wpisuje numer zamówienia w opis przesyłki (`comments`)
+- ma w formularzu „Utwórz przesyłkę” listę gabarytów A/B/C: wybór wpisuje wymiary gabarytu dla tego zamówienia (waga zostaje), a wymiary dalej można poprawić ręcznie
 - podpowiada w formularzu „Utwórz przesyłkę” wagę zamówienia z HikaShopa i przypomina, żeby porównać wymiary i wagę z gotową paczką
 - wysyła jedną paczkę na przesyłkę
 - bez pobrania i bez ubezpieczenia; kuriera po paczki zamawia się w Managerze Paczek

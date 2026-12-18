@@ -1,7 +1,7 @@
 <?php
 /**
  * @package     HikaShop InPost Paczkomaty Shipping Plugin
- * @version     4.3.1
+ * @version     4.3.2
  * @copyright   (C) 2026
  * @license     GNU/GPLv3 http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -496,6 +496,18 @@ class InpostHika extends \hikashopShippingPlugin
 				if ($isCourier) {
 					// Wymiary i waga dla TEGO zamówienia (domyślnie gabaryt i waga z ustawień metody)
 					$courierDefaults = $this->courierDefaults($shippingParams, $order);
+					// Gabaryt dla TEGO zamówienia: wybór wpisuje jego wymiary w pola niżej, waga zostaje.
+					// Bez atrybutu name, więc nic nie wysyła: przesyłka bierze wymiary z pól.
+					$defaultSize = (string)($shippingParams->default_parcel_size ?? '');
+					echo '<label style="display:inline-block; margin-right:8px; color:#333;">'
+						. Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SELECT_PARCEL_SIZE') . ': '
+						. '<select onchange="var d=JSON.parse(this.value);for(var k in d){this.form.elements[\'parcel_\'+k].value=d[k];}" style="padding:6px; border-radius:4px;">';
+					foreach (self::PARCEL_SIZE_DIMENSIONS as $sizeValue => $dimensions) {
+						$selected = ($sizeValue === $defaultSize) ? ' selected' : '';
+						echo '<option value="' . htmlspecialchars(json_encode($dimensions), ENT_QUOTES, 'UTF-8') . '"' . $selected . '>'
+							. htmlspecialchars(Text::_('PLG_HIKASHOPSHIPPING_INPOST_HIKA_SIZE_' . strtoupper($sizeValue))) . '</option>';
+					}
+					echo '</select></label>';
 					foreach (self::COURIER_PARCEL_FIELDS as $field => $step) {
 						// Pole liczbowe przeglądarki odrzuca przecinek („3,5” wpisane w ustawieniach).
 						$value = str_replace(',', '.', (string)$courierDefaults[$field]);
